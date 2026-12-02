@@ -78,8 +78,7 @@ pass
 def generate_sliding_window_with_sink(window_size: int):
     def sliding_window(batch, head, q_idx, kv_idx):
         causal_mask = (q_idx + 1) >= kv_idx
-        # Official PyTorch attends 1 extra token (windowed_mask q_idx - kv_idx <= window_size); HuggingFace and official
-        # GPT OSS attend only 128 tokens, not 128+1.
+        # Official PyTorch attends 1 extra token; HF and GPT OSS attend only 128, not 128+1.
         windowed_mask = (q_idx + 1) - kv_idx < window_size
         sink_first_column = kv_idx == 0
         return (causal_mask & windowed_mask) | sink_first_column
@@ -90,7 +89,6 @@ pass
 @functools.lru_cache
 def generate_sink_score_mod(sink_weights : torch.Tensor):
     def sink_score_mod(score, batch, head, q_idx, kv_idx):
-        # Sink token is at the first location
         return torch.where(
             kv_idx == 0,
             sink_weights[head].to(score.dtype) + 0.0, # Add +0 to allow gradients
@@ -110,8 +108,7 @@ def old_flex_attention_with_sink(
     sliding_window = None,
     compile = True,
 ):
-    """One sink token for full/sliding window attention (cf. Efficient Streaming Language Models with Attention Sinks),
-    primarily GPT-OSS; training only, since inference breaks KV cache absolute positioning."""
+    """One sink token; training only, since inference breaks KV cache absolute positioning."""
     if not self_attn.training:
         raise NotImplementedError("Unsloth: This version of flex attention only works for training")
     assert getattr(self_attn, "sinks", None) is not None, "Unsloth: self_attn must have sinks"
@@ -193,24 +190,22 @@ def flex_attention_with_sink(
         if is_training or (
             not is_training and (not has_flex_cache or qlen_Q != 1)
         ):
+            assert attention_mask.dim() == 2, f"Unsloth: Attention_mask has dim = {attention_mask.dim()}"
+            # Left padding; int64 since argmax rejects bool masks (TRL PPO).
+            padding_start_idx = attention_mask.to(torch.int64).argmax(1).to(query.device)
+            mask_mod = \
+                generate_sliding_window_mask_with_padding(sliding_window, padding_start_idx) \
+                if type(sliding_window) is int and sliding_window != 0 else \
+                generate_causal_mask_with_padding(padding_start_idx)
             if is_training:
                 if has_flex_cache:
                     del self_attn._flex_attention_cache
             else:
-                # Consider left padding as well for prefill
-                assert attention_mask is not None
-                assert attention_mask.dim() == 2, f"Unsloth: Attention_mask has dim = {attention_mask.dim()}"
-                # We must account for left padding
-                padding_start_idx = attention_mask.argmax(1).to(query.device)
                 do_padding = torch.arange(max(qlen_Q, qlen_KV), device = query.device).repeat((bsz, 1)) < padding_start_idx.unsqueeze(0).T
                 # Padded tokens: Q=1 and K=-inf so Q*K=-inf gives exp=0; Q=K=0 would give Q*K=0 and exp(0)=1, which is wrong.
                 query.transpose(2, 1)[do_padding[:, :qlen_Q ]] = 1
                 key  .transpose(2, 1)[do_padding[:, :qlen_KV]] = -torch.inf
                 value.transpose(2, 1)[do_padding[:, :qlen_KV]] = 0
-                mask_mod = prefill_mask_mod = \
-                    generate_sliding_window_mask_with_padding(sliding_window, padding_start_idx) \
-                    if type(sliding_window) is int and sliding_window != 0 else \
-                    generate_causal_mask_with_padding(padding_start_idx)
                 decoding_mask_mod = \
                     generate_decoding_sliding_window_mask_with_padding(sliding_window, padding_start_idx) \
                     if type(sliding_window) is int and sliding_window != 0 else \
@@ -220,7 +215,6 @@ def flex_attention_with_sink(
             block_mask = self_attn._flex_attention_cache(key)
         pass
     pass
-    # mask_mod for training and decoding steps
     if mask_mod is None:
         mask_mod = \
             generate_sliding_window_mask(sliding_window) \
@@ -250,7 +244,6 @@ def flex_attention_with_sink(
     
     # Version 2 (commented out) uses logaddexp, i.e. log(exp(x1) + exp(x2)), to add the sink to the logsumexp.
 
-    ### Version 3: Most simple uses sigmoid and scale
     sink_scale = torch.sigmoid(logsumexp - self_attn.sinks.unsqueeze(1))
 
     # All 3 versions scale the original attn_output!
@@ -386,7 +379,6 @@ def flash_attention_left_padded(
         scale = 1.0 / math.sqrt(head_dim)
 
     kwargs = dict( scale = scale,)
-    # Only pass window sizes if you actually want sliding window
     if window_size_left is not None:
         kwargs["window_size_left"] = int(window_size_left)
         kwargs["window_size_right"] = 0  # causal right window

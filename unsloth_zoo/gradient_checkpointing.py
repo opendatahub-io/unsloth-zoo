@@ -21,6 +21,7 @@ from contextlib import contextmanager, nullcontext
 import os
 import functools
 import inspect
+import sys
 import warnings
 import gc
 import collections
@@ -28,9 +29,20 @@ import heapq
 import threading
 import weakref
 from .utils import _get_dtype, Version, is_distributed
-# Re-exported under its old name: it lives in integrated_device.py so the import-time
-# allocator block can share the topic without importing torch.
-from .integrated_device import _any_device_integrated
+from .saved_attention import (
+    new_saved_attention_frame,
+    saved_attention_scope,
+    save_attention_requested,
+    patch_transformers_saved_attention,
+    release_saved_attention_host_pool,
+)
+# Re-exported; lives in integrated_device.py so the import-time allocator block avoids torch.
+from .integrated_device import (
+    KEEP_ON_DEVICE_ENV,
+    _any_device_integrated,
+    _env_tristate,
+    unified_memory_device_indices,
+)
 from .device_type import (
     is_hip,
     get_device_type,
@@ -62,7 +74,6 @@ __all__ = [
     "get_activation_offload_stats",
 ]
 
-# Initial buffer sizes for gradient checkpointing
 INITIAL_CPU_BUFFER_SIZE = 128 * 1024       # per CPU buffer
 INITIAL_GPU_BUFFER_SIZE = 2 * 256 * 2048   # per GPU buffer
 INITIAL_CPU_BUFFER_COUNT = 200             # number of CPU buffers
@@ -71,23 +82,79 @@ DOUBLE_BUFFER_HEADROOM = 512 * 1024 * 1024 # min free CUDA memory to enable doub
 
 @functools.cache
 def _double_buffer_disabled():
-    # Cached: computed once on the first GC init (after device selection), never at
-    # import, so it does not probe the GPU before the caller picks its device. Double
-    # buffering overlaps the H2D offload copy with compute, but on unified-memory devices
-    # (AMD APUs gfx1150/1151, NVIDIA GB10) there is no transfer to hide: pure overhead
-    # (~2x slower, no memory saved). UNSLOTH_DISABLE_DOUBLE_BUFFER=0/1 forces it; else
-    # disable when any visible device is integrated.
+    # Cached at first GC init, never at import (no early GPU probe); off on integrated devices (no
+    # H2D copy to hide, ~2x slower, no memory saved); UNSLOTH_DISABLE_DOUBLE_BUFFER=0/1 forces it.
     env = os.environ.get("UNSLOTH_DISABLE_DOUBLE_BUFFER")
     if env is not None: return env == "1"
     if DEVICE_TYPE not in ("cuda", "hip"): return False
-    return _any_device_integrated()
+    return _any_device_integrated() or bool(_keep_on_device_indices())
 
 
-# Pinned (page-locked) host memory is a far smaller budget than VRAM or RAM, and
-# exhausting it looks like a bare "CUDA error: out of memory" on an empty GPU. WSL2
-# caps it near 1-2GB and refuses single pinned allocations past a few MB, so fall
-# back to pageable memory (slower, no compute overlap) instead of dying. See
-# unslothai/unsloth 338, 1552, 1744, 1797 and https://docs.nvidia.com/cuda/wsl-user-guide/index.html#known-limitations-for-linux-cuda-applications
+@functools.cache
+def _keep_on_device_indices():
+    # Unified-memory devices (AMD gfx1150/1151, NVIDIA GB10) keep inputs on device since offloading
+    # saves nothing; cached at first GC init after device selection, never at import;
+    # UNSLOTH_GC_KEEP_ON_DEVICE=1 keeps all, 0 offloads all.
+    if DEVICE_TYPE not in ("cuda", "hip"): return frozenset()
+    return unified_memory_device_indices()
+
+
+_WARNED_KEEP_ON_DEVICE = False
+_WARNED_KEEP_LOW_MEMORY = False
+# Free memory below which unified devices offload again; their budget may be under host RAM.
+KEEP_ON_DEVICE_HEADROOM_MIN  = 2 * 1024 * 1024 * 1024
+KEEP_ON_DEVICE_HEADROOM_FRAC = 0.05
+# _KEEP_BUDGET tracks free as last mem_get_info minus later allocs; re-reads see outside use.
+_KEEP_BUDGET = {}
+_KEEP_BUDGET_REFRESH = 256
+
+
+def _device_free_bytes(device_index):
+    free, total = torch.cuda.mem_get_info(device_index)
+    # Blocks torch has cached but not handed out are free for the next activation too.
+    cached = torch.cuda.memory_reserved(device_index) - torch.cuda.memory_allocated(device_index)
+    return int(free) + max(int(cached), 0), int(total)
+
+
+def _keeps_on_device(device_index, nbytes = 0):
+    global _WARNED_KEEP_ON_DEVICE, _WARNED_KEEP_LOW_MEMORY
+    keep = _keep_on_device_indices()
+    if not keep or device_index not in keep: return False
+    try:
+        allocated = int(torch.cuda.memory_allocated(device_index))
+    except Exception:
+        return False # cannot tell: offload, as before
+    budget = _KEEP_BUDGET.get(device_index)
+    projected = None if budget is None else budget[0] - max(allocated - budget[1], 0)
+    if projected is None or projected - nbytes < 2 * budget[2] or budget[3] >= _KEEP_BUDGET_REFRESH:
+        try:
+            free, total = _device_free_bytes(device_index)
+        except Exception:
+            return False # cannot tell: offload, as before
+        headroom = max(KEEP_ON_DEVICE_HEADROOM_MIN, int(total * KEEP_ON_DEVICE_HEADROOM_FRAC))
+        budget = _KEEP_BUDGET[device_index] = [free, allocated, headroom, 0]
+        projected = free
+    budget[3] += 1
+    if projected - nbytes < budget[2]:
+        if not _WARNED_KEEP_LOW_MEMORY:
+            _WARNED_KEEP_LOW_MEMORY = True
+            print("Unsloth: GPU memory is nearly full, so gradient checkpointing offloads activations to RAM again.")
+        return False
+    if not _WARNED_KEEP_ON_DEVICE:
+        _WARNED_KEEP_ON_DEVICE = True
+        if _keep_on_device_forced():
+            # A discrete GPU can be selected too: do not claim it shares memory with the CPU.
+            print(f"Unsloth: {KEEP_ON_DEVICE_ENV}=1, so gradient checkpointing keeps activations on the device.")
+        else:
+            print("Unsloth: GPU shares memory with the CPU, so gradient checkpointing keeps activations on the device.")
+    return True
+
+
+def _keep_on_device_forced():
+    return _env_tristate(KEEP_ON_DEVICE_ENV) is True
+
+
+# WSL2 caps pinned memory near 1-2GB, else pageable; unslothai/unsloth 338, 1552, 1744, 1797.
 PINNED_MEMORY_AVAILABLE = True
 _WARNED_ABOUT_PINNED_MEMORY = False
 
@@ -118,12 +185,8 @@ def _warn_pinned_unavailable(detail):
     )
 
 
-# Tensor.is_pinned() is a cudaPointerGetAttributes driver query, not a cached flag,
-# and the two offload copies run once per checkpointed layer per micro batch. Cache
-# the answer on the buffer itself instead of in a list parallel to CPU_BUFFERS: a
-# parallel list can drift out of step with the slot it describes and claim a pageable
-# buffer is pinned, which would issue an async copy out of pageable memory. Readers
-# use getattr(..., False), so an unmarked buffer only costs a synchronous copy.
+# Pinned flag lives on the buffer (is_pinned() is a driver query): a drifted parallel list would
+# mark pageable buffers pinned, so async copies read pageable memory; unmarked costs a sync copy.
 HOST_PINNED_ATTR = "_unsloth_is_pinned"
 
 
@@ -157,6 +220,7 @@ def _new_host_buffer(numel, dtype):
 def _grow_host_buffer(buffer, new_size):
     """resize_ on a pinned buffer issues a fresh, larger cudaHostAlloc, which can fail."""
     if new_size <= buffer.numel(): return _mark_host_buffer(buffer)
+    new_size = _exact_growth_numel(new_size, buffer.element_size())
     old_bytes = _storage_bytes(buffer)
     if new_size * buffer.element_size() <= old_bytes:
         # A shrunk buffer keeps its storage, so this resize_ allocates nothing.
@@ -165,8 +229,7 @@ def _grow_host_buffer(buffer, new_size):
     new_bytes = max(old_bytes, new_size * buffer.element_size())
     pinned = getattr(buffer, HOST_PINNED_ATTR, False)
     if not pinned:
-        # Contents are rewritten before every read, so a pageable slot can take a fresh block:
-        # pinned again once RAM allows, instead of staying pageable after one low-RAM moment.
+        # Pageable slots take a fresh block when rewritten, so they re-pin once RAM allows.
         return _new_host_buffer(new_size, buffer.dtype)
     # resize_ takes a new pinned block and hands the old one back to the host cache.
     with _PINNED_LOCK:  # held through allocation: no double-spent headroom
@@ -184,6 +247,7 @@ def _grow_host_buffer(buffer, new_size):
         try:
             buffer.resize_(new_size)
             if pinned: _release_pinned(old_bytes)
+            _note_outgrown_block(old_bytes)
             return _mark_host_buffer(buffer)
         except RuntimeError as e:
             if pinned: _release_pinned(new_bytes)
@@ -193,16 +257,10 @@ def _grow_host_buffer(buffer, new_size):
             return _mark_host_buffer(torch.empty(new_size, dtype = buffer.dtype, device = "cpu"))
 
 
-# Pinned pages cannot be swapped and every local rank pins its own pool (Arctic ALST), so
-# past block_swap's per-rank budget new offload buffers stay pageable.
-# torch's CachingHostAllocator rounds each pinned block up to a power of two and keeps
-# freed blocks page-locked in per-size free lists until empty_host_cache (aten/src/ATen/
-# core/CachingHostAllocator.h: PowerOf2Ceil in allocate, free_list_ in free, torch 2.6
-# through 2.15; 2.13+ settings turn both off above a size, see _host_alloc_policy). So
-# GC_PINNED_BYTES charges rounded blocks; a release moves one into _PINNED_CACHED, and it drops
-# only when torch.cuda.host_memory_stats() shows the allocator holding less.
-# A single local rank has no other ranks to leave RAM for, and a refused pin still stores the
-# same bytes pageable, so it only refuses a block that would not fit in the RAM available now.
+# Host allocator rounds pinned blocks to powers of two and keeps freed ones pinned until
+# empty_host_cache (torch 2.6-2.15; 2.13+ settings turn both off above a size), so GC_PINNED_BYTES
+# charges rounded blocks; a release moves one to _PINNED_CACHED until host_memory_stats shows less
+# held.
 GC_PINNED_BYTES = 0
 GC_PINNED_CAP = None        # None = not computed yet, -1 = uncapped, -2 = per block (one rank)
 _PIN_PER_BLOCK = -2
@@ -214,12 +272,19 @@ _HOST_HELD_BASELINE = None  # allocator bytes not ours when the cap was computed
 _PINNED_RELEASED = 0        # settings mode: blocks released since the last flush (may wait on events)
 
 
-# torch 2.13+ (c10/core/AllocatorConfig.h): above the round threshold / max cached size blocks are exact;
-# freed blocks above max cached size go back to the OS. torch 2.12 ignores the keys.
+# torch 2.13+: blocks above the round threshold are exact; torch 2.12 ignores these keys.
 _HOST_ALLOC_POLICY = (None, None, None)
 _TORCH_MINOR = Version(torch.__version__).release[:2]
 _HOST_ALLOC_KNOBS = _TORCH_MINOR >= (2, 13)
 _INF = float("inf")
+
+
+def _env_allocator_settings():
+    # The variable torch parsed at startup: the first one set, in c10/core/AllocatorConfig.cpp's order.
+    for var in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
+        value = os.environ.get(var)
+        if value is not None: return value
+    return ""
 
 
 def _host_allocator_settings():
@@ -227,11 +292,11 @@ def _host_allocator_settings():
     if getter is not None:
         try: return getter() or ""
         except Exception: pass
-    return os.environ.get("PYTORCH_ALLOC_CONF") or os.environ.get("PYTORCH_CUDA_ALLOC_CONF") or ""
+    return _env_allocator_settings()
 
 
-def _parse_host_alloc_policy(settings):
-    round_max = cached_max = _INF
+def _parse_host_alloc_policy(settings, prior = (_INF, _INF)):
+    round_max, cached_max = prior
     for item in settings.split(","):
         key, _, value = item.partition(":")
         key = key.strip()
@@ -250,7 +315,9 @@ def _host_alloc_policy():
     settings = _host_allocator_settings()
     policy = _HOST_ALLOC_POLICY
     if settings != policy[0]:
-        policy = _HOST_ALLOC_POLICY = (settings, *_parse_host_alloc_policy(settings))
+        # Fold into the policy in effect: torch reports only the last, so omitted keys persist.
+        prior = policy[1:] if policy[0] is not None else _parse_host_alloc_policy(_env_allocator_settings())
+        policy = _HOST_ALLOC_POLICY = (settings, *_parse_host_alloc_policy(settings, prior))
         if policy[1] != _INF: _warn_short_block_reuse()
     return policy[1], policy[2]
 
@@ -267,6 +334,65 @@ def _warn_short_block_reuse():
         "Gradient checkpointing offload grows pinned buffers, so upgrade torch or unset it.",
         stacklevel = 2,
     )
+
+
+# Slot = hidden*tokens*2 bytes, often not a power of two (Qwen3-4B at 32k: 160MB pins as 256MB);
+# torch 2.14+ CUDA sets pinned_max_round_threshold_mb so blocks above _GC_PINNED_EXACT_MB pin exact
+# (2.13 can hand out short blocks), unless user set a pinned knob; UNSLOTH_GC_PINNED_EXACT=0 off.
+_GC_PINNED_EXACT_MB = 4
+_GC_PINNED_EXACT = False
+_PINNED_KNOBS = ("pinned_max_round_threshold_mb", "pinned_max_cached_size_mb")
+
+
+def _maybe_enable_exact_pinned():
+    global _GC_PINNED_EXACT
+    if _GC_PINNED_EXACT: return True
+    if os.environ.get("UNSLOTH_GC_PINNED_EXACT", "1") == "0": return False
+    if DEVICE_TYPE != "cuda" or getattr(torch.version, "hip", None) or _TORCH_MINOR < (2, 14): return False
+    setter = getattr(torch._C, "_accelerator_setAllocatorSettings", None)
+    if setter is None: return False
+    current = _host_allocator_settings()
+    user = [current] + [os.environ.get(var) or "" for var in
+        ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_ALLOC_CONF")]
+    if any(knob in text for text in user for knob in _PINNED_KNOBS): return False
+    # torch reports only the latest settings string: a pinned knob set by an earlier update stays in effect.
+    if any(v != _INF for v in _host_alloc_policy()): return False
+    # Each call resets max_split_size_mb, roundup_power2_divisions and garbage_collection_threshold
+    # to defaults, so pass the settings in effect back in with ours appended.
+    try: setter(",".join(filter(None, (current, f"pinned_max_round_threshold_mb:{_GC_PINNED_EXACT_MB}"))))
+    except Exception: return False
+    _GC_PINNED_EXACT = True
+    return True
+
+
+def _exact_growth_numel(numel, itemsize):
+    """Exact blocks are only reused by requests no larger, so a slot that grows with the sequence length
+    would pin a fresh block each time. Grow in 1/8 power-of-two steps: few growths, under 12.5% slack."""
+    nbytes = numel * itemsize
+    if not _GC_PINNED_EXACT or nbytes <= (_GC_PINNED_EXACT_MB << 20): return numel
+    step = 1 << (nbytes.bit_length() - 4)
+    return -(-(-(-nbytes // step) * step) // itemsize)
+
+
+_EXACT_OUTGROWN = False
+
+
+def _note_outgrown_block(old_bytes):
+    """An outgrown exact block fits none of the larger requests that follow, so it would stay pinned in
+    torch's cache. Free it now if its copies are done (no sync: last used in an earlier step), else at the
+    next step's first offload, after a sync."""
+    global _EXACT_OUTGROWN
+    if not _GC_PINNED_EXACT or old_bytes <= (_GC_PINNED_EXACT_MB << 20): return
+    _EXACT_OUTGROWN = True
+    try: torch._C._host_emptyCache()
+    except Exception: pass
+
+
+def _flush_outgrown_blocks():
+    global _EXACT_OUTGROWN
+    if not _EXACT_OUTGROWN: return
+    _EXACT_OUTGROWN = False
+    with _PINNED_LOCK: _empty_host_cache()
 
 
 def _pinned_block_bytes(nbytes):
@@ -324,25 +450,25 @@ def _compute_pinned_cap(held = None):
         try: return max(0, int(float(env) * (1 << 30)))
         except ValueError: pass
     try:
-        import psutil
         from .block_swap import _PIN_RESERVE_MIN_BYTES, _PIN_RESERVE_FRACTION, _local_world_size
-        vm = psutil.virtual_memory()
+        from .memory_budget import host_memory_bytes
+        total, available = host_memory_bytes()
     except Exception:
         return -1  # unmeasurable: keep the old uncapped behaviour
     if _local_world_size() == 1: return _PIN_PER_BLOCK
-    reserve = max(_PIN_RESERVE_MIN_BYTES, int(vm.total * _PIN_RESERVE_FRACTION))
+    reserve = max(_PIN_RESERVE_MIN_BYTES, int(total * _PIN_RESERVE_FRACTION))
     # Free RAM already excludes pinned bytes, so add back what is held (ours, or all in counted mode).
-    return max(0, vm.available - reserve) // _local_world_size() + (GC_PINNED_BYTES if held is None else held)
+    return max(0, available - reserve) // _local_world_size() + (GC_PINNED_BYTES if held is None else held)
 
 
 def _block_fits_host_ram(block):
     """One local rank: pin unless the block would leave under min(1 GiB, 10% of RAM) available."""
     try:
-        import psutil
-        vm = psutil.virtual_memory()
+        from .memory_budget import host_memory_bytes
+        total, available = host_memory_bytes()
     except Exception:
         return True
-    return block + min(_PIN_HEADROOM_BYTES, vm.total // 10) <= vm.available
+    return block + min(_PIN_HEADROOM_BYTES, total // 10) <= available
 
 
 def _synchronize_used_devices():
@@ -363,14 +489,11 @@ def _empty_host_cache():
     if DEVICE_TYPE not in ("cuda", "hip"): return False
     ours = sum(k * v for k, v in _PINNED_CACHED.items())
     free = _host_allocator_free_bytes()
-    # host_memory_stats() does not process pending copy events, so a dead block whose last use was a
-    # non_blocking copy (every pinned offload slot) still reads as active there: our own released
-    # blocks are reason enough to flush, and _host_emptyCache processes those events first.
+    # host_memory_stats() misses pending non_blocking copies; released blocks justify a flush.
     released = _PINNED_RELEASED
     if not (ours or released or free): return False
     if ours or released:
-        # _host_emptyCache only frees blocks whose copy events completed: wait for our released
-        # blocks' last non_blocking copies, or the bookkeeping below drops blocks still held.
+        # Sync released copies first: _host_emptyCache frees only blocks with completed copies.
         _synchronize_used_devices()
     try: torch._C._host_emptyCache()
     except Exception: return False
@@ -410,8 +533,7 @@ def _reserve_pinned_unlocked(nbytes):
     if _PINNED_CACHED.get(block, 0) > 0:
         _PINNED_CACHED[block] -= 1
         free = _host_allocator_free_bytes()
-        # Under a fixed cap a refusal here is sticky (pageable copies never drain the queue), so
-        # check the event queue; the per block mode re-checks host RAM below instead.
+        # Fixed cap: refusal is sticky, so check the event queue; per-block re-checks host RAM.
         if free is None or free >= block or (
             GC_PINNED_CAP is not None and GC_PINNED_CAP >= 0 and _host_cache_reuses_block(block)
         ):
@@ -557,8 +679,7 @@ def _release_pinned_unlocked(nbytes):
 
 
 
-# Releases may run on autograd worker threads. Held from the cap check through allocation, so two
-# callers cannot spend the same headroom (re-entrant for flushes).
+# Autograd threads also release; spanning cap check and allocation stops double-spent headroom.
 _PINNED_LOCK = threading.RLock()
 
 
@@ -578,12 +699,8 @@ def _view_bytes_as(buffer, nbytes, dtype, shape):
     return buffer.view(torch.uint8)[:nbytes].view(dtype).view(shape)
 
 
-# float32 activations offloaded while autocast is on for their device (FORCE_FLOAT32 residuals under fp16 /
-# bf16 autocast) are stored as bfloat16, the same bytes as before, and cast back to float32 for the
-# recompute. float16 overflows gemma3 residuals (~3e5) and per-row scaled float16 spiked grad norms 20x on a
-# T4 (outlier rows leave small entries subnormal). Without autocast the model trains in true float32, where
-# bf16 storage drifted LoRA grads ~0.1% (up to 4% on one full finetuning param), so those are stored exactly.
-# UNSLOTH_OFFLOAD_FP32=exact always keeps float32, =bf16 always stores bfloat16, unset / auto picks per tensor.
+# UNSLOTH_OFFLOAD_FP32=exact|bf16 forces; auto stores autocast fp32 offloads as bf16 (fp16 overflows
+# gemma3 residuals, spiked grad norms 20x on T4; bf16 drifts LoRA grads ~0.1%), else exact.
 def _fp32_offload_mode():
     mode = os.environ.get("UNSLOTH_OFFLOAD_FP32", "auto").strip().lower()
     if mode in ("exact", "fp32", "float32"): return "exact"
@@ -610,8 +727,7 @@ def _offload_store_dtype(tensor):
 
 @contextmanager
 def _no_inference_mode():
-    # Allocate GC buffers outside inference_mode (but in no_grad) so a later
-    # offload copy_ does not raise on an inference tensor (unsloth#3828).
+    # Create GC buffers outside inference_mode, or a later offload copy_ fails (unsloth#3828).
     try:
         leave_inference = torch.inference_mode(False)
     except (TypeError, AttributeError):
@@ -648,7 +764,6 @@ def _calculate_n_gradient_checkpoints(
     size = n_layers // n_checkpoints
     sizes = np.full(n_checkpoints, size, dtype = int)
     leftovers = n_layers % n_checkpoints
-    # Append leftovers from the right
     for k in range(leftovers):
         sizes[n_checkpoints-1-k] += 1
     boundaries = np.hstack((0, np.cumsum(sizes)))
@@ -718,13 +833,9 @@ pass
 # ---------------------------------------------------------------------------
 # Gradient-checkpoint recompute marker
 # ---------------------------------------------------------------------------
-# Thread-local flag, True only while a gradient-checkpoint backward is re-running
-# its wrapped forward to rebuild activations. Consumers (e.g. the MoE grouped-mm
-# recompute policy) read it via in_gradient_checkpoint_recompute() to decide whether
-# to pin a freshly dequantized tensor for the immediate backward (cheap under
-# checkpointing) or recompute it later. The context manager always restores the
-# previous value, so it is idempotent and safe under nesting and exceptions, and it
-# never alters checkpointing behaviour itself.
+# Thread-local, True only while checkpoint backward re-runs forward (MoE recompute policy reads it);
+# context manager always restores the prior value, is idempotent, safe under nesting and exceptions,
+# and never alters checkpointing.
 _GC_RECOMPUTE_TLS = threading.local()
 
 
@@ -734,13 +845,292 @@ def in_gradient_checkpoint_recompute() -> bool:
 
 
 @contextmanager
-def _gradient_checkpoint_recompute_marker():
+def _gradient_checkpoint_recompute_marker(function = None):
     previous = getattr(_GC_RECOMPUTE_TLS, "active", False)
+    previous_function = getattr(_GC_RECOMPUTE_TLS, "function", None)
     _GC_RECOMPUTE_TLS.active = True
+    _GC_RECOMPUTE_TLS.function = function
     try:
         yield
     finally:
         _GC_RECOMPUTE_TLS.active = previous
+        _GC_RECOMPUTE_TLS.function = previous_function
+
+
+def _module_forward_chain(module):
+    function = getattr(type(module), "forward", None)
+    for _ in range(8):
+        if function is None:
+            return
+        yield function
+        function = getattr(function, "__wrapped__", None)
+pass
+
+
+def _calls_whole_module(function, module):
+    if not isinstance(module, torch.nn.Module):
+        return False
+    if function in (torch.nn.Module.__call__, torch.nn.Module._call_impl):
+        return True
+    return any(function is forward for forward in _module_forward_chain(module))
+pass
+
+
+def _replayed_module(function):
+    """Module whose call is the whole checkpointed function, else None. Any shape that could add work
+    after the module returns (lambdas, other methods) must resolve to None."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    for _ in range(8):
+        if isinstance(function, _KeywordArgumentCall):
+            function = function.function
+            continue
+        if isinstance(function, torch.nn.Module):
+            # An overridden __call__ may transform forward's output.
+            return function if type(function).__call__ in (torch.nn.Module.__call__, torch.nn.Module._call_impl) else None
+        if isinstance(function, functools.partial):
+            inner = function.func
+            if inspect.ismethod(inner):
+                owner = inner.__self__
+                return owner if _calls_whole_module(inner.__func__, owner) else None
+            owner = function.args[0] if function.args else None
+            return owner if _calls_whole_module(inner, owner) else None
+        if inspect.ismethod(function):
+            owner = function.__self__
+            return owner if _calls_whole_module(function.__func__, owner) else None
+        module = getattr(function, "_unsloth_checkpoint_module", None)
+        return module if isinstance(module, torch.nn.Module) else None
+    return None
+pass
+
+
+def gradient_checkpoint_replay_module():
+    """During a reentrant checkpoint replay, the module whose output nothing else reads; else None."""
+    if not getattr(_GC_RECOMPUTE_TLS, "active", False):
+        return None
+    function = getattr(_GC_RECOMPUTE_TLS, "function", None)
+    if function is None:
+        return None
+    module = _replayed_module(function)
+    # Forward hooks may read the output.
+    if module is None or module._forward_hooks or torch.nn.modules.module._global_forward_hooks:
+        return None
+    return module
+
+
+# ---------------------------------------------------------------------------
+# Same MoE routing in the checkpoint replay as in the forward that made the loss
+# ---------------------------------------------------------------------------
+# Replay reuses first-pass MoE routing (compile rounds differ by a bf16 ulp); read by eager or
+# opaque ops, never traced code, so no graph guards; UNSLOTH_MOE_GC_SAME_ROUTING=0 disables.
+_GC_ROUTING_TLS = threading.local()
+MOE_GC_ROUTING_STATS = collections.Counter()   # stored / reused / mismatch / unmatched
+GC_SELECTION_STATS = collections.Counter()     # stored / reused / mismatch / unmatched
+
+
+class CheckpointRoutingFrame:
+    """First-pass routing in call order. Kept for the checkpoint context's lifetime and read through a cursor reset
+    at each replay, so a second backward (retain_graph) replays the same routing."""
+    __slots__ = (
+        "entries", "cursor", "replaying", "current", "kept", "dequant_chunks", "selections", "selection_cursor",
+        "__weakref__",
+    )
+
+    def __init__(self):
+        self.entries = []
+        self.cursor = 0
+        self.replaying = False
+        self.current = None   # entry index of the MoE call being routed now (moe_checkpoint_call)
+        self.kept = {}        # first-pass frozen base expert outputs the replay reuses (moe_gc_keep_base)
+        self.dequant_chunks = {}   # first-pass expert dequant chunk decisions the replay reuses (moe_utils)
+        self.selections = []       # first-pass (key, value) of no-grad selection ops (checkpoint_replayed_selection)
+        self.selection_cursor = 0
+
+
+def _new_checkpoint_routing_frame(tensors):
+    """A frame only when the checkpoint will run backward (some input requires grad)."""
+    if os.environ.get("UNSLOTH_MOE_GC_SAME_ROUTING", "1") == "0":
+        return None
+    for t in tensors:
+        if isinstance(t, torch.Tensor) and t.requires_grad:
+            return CheckpointRoutingFrame()
+    return None
+
+
+@contextmanager
+def _checkpoint_routing_scope(frame, replay):
+    previous = getattr(_GC_ROUTING_TLS, "frame", None)
+    if frame is not None:
+        frame.replaying = replay
+        frame.cursor = 0
+        frame.current = None
+        frame.selection_cursor = 0
+    _GC_ROUTING_TLS.frame = frame
+    try:
+        yield
+    finally:
+        _GC_ROUTING_TLS.frame = previous
+        if frame is not None and replay and frame.cursor < len(frame.entries):
+            MOE_GC_ROUTING_STATS["unmatched"] += len(frame.entries) - frame.cursor
+        if frame is not None and replay and frame.selection_cursor < len(frame.selections):
+            GC_SELECTION_STATS["unmatched"] += len(frame.selections) - frame.selection_cursor
+
+
+def checkpoint_replayed_selection(key, compute):
+    """`compute()` for a no-grad selection op inside a checkpointed call (a sparse-attention indexer's top-k): the
+    first pass stores its result in the routing frame, the replay returns the stored one instead of running it again.
+
+    The selection gets no gradient and depends only on the call's inputs, so the replay skips its cost and keeps the
+    forward's picks (a recompute can flip ties). Entries match by call order and `key`; a mismatch runs `compute()`
+    from there on. Eager only: traced code and calls outside a frame just run `compute()`.
+    UNSLOTH_GC_REPLAY_SELECTION=0 disables."""
+    frame = getattr(_GC_ROUTING_TLS, "frame", None)
+    if frame is None or torch.compiler.is_compiling() or os.environ.get("UNSLOTH_GC_REPLAY_SELECTION", "1") == "0":
+        return compute()
+    if not frame.replaying:
+        value = compute()
+        frame.selections.append((key, value))
+        GC_SELECTION_STATS["stored"] += 1
+        return value
+    cursor = frame.selection_cursor
+    if cursor < len(frame.selections) and frame.selections[cursor][0] == key:
+        frame.selection_cursor = cursor + 1
+        GC_SELECTION_STATS["reused"] += 1
+        return frame.selections[cursor][1]
+    GC_SELECTION_STATS["mismatch"] += 1
+    frame.selection_cursor = len(frame.selections)
+    return compute()
+
+
+@contextmanager
+def suspended_checkpoint_routing():
+    """No routing frame inside: for throwaway probe forwards that are not the call making the loss."""
+    previous = getattr(_GC_ROUTING_TLS, "frame", None)
+    _GC_ROUTING_TLS.frame = None
+    try:
+        yield
+    finally:
+        _GC_ROUTING_TLS.frame = previous
+
+
+def _checkpoint_route_eager(top_k_index, top_k_weights, grad_mode):
+    """(ids, weights) the experts must use: the first pass's in a replay, else the given ones."""
+    frame = getattr(_GC_ROUTING_TLS, "frame", None)
+    if frame is None:
+        return None
+    frame.current = None
+    if not frame.replaying:
+        # Only no-grad calls make the loss's forward; a grad-mode trial inside it does not.
+        if not grad_mode:
+            frame.entries.append((top_k_index.detach().clone(), top_k_weights.detach().clone()))
+            frame.current = len(frame.entries) - 1
+            MOE_GC_ROUTING_STATS["stored"] += 1
+        return None
+    if not grad_mode or frame.cursor >= len(frame.entries):
+        return None
+    index, weights = frame.entries[frame.cursor]
+    frame.cursor += 1
+    if (
+        index.shape != top_k_index.shape or index.dtype != top_k_index.dtype or index.device != top_k_index.device
+        or weights.shape != top_k_weights.shape or weights.dtype != top_k_weights.dtype
+        or weights.device != top_k_weights.device
+    ):
+        # Not the same call (a layer that routes differently in its replay): keep the replay's routing.
+        MOE_GC_ROUTING_STATS["mismatch"] += 1
+        frame.cursor = len(frame.entries)
+        return None
+    frame.current = frame.cursor - 1
+    MOE_GC_ROUTING_STATS["reused"] += 1
+    return index, weights
+
+
+def moe_checkpoint_call():
+    """(frame, entry index, replaying) for the MoE experts call whose routing was just stored (first pass) or
+    reused (replay), else None; consumed by the read, so a later call without routing gets None. Eager only."""
+    frame = getattr(_GC_ROUTING_TLS, "frame", None)
+    if frame is None:
+        return None
+    current = frame.current
+    frame.current = None
+    if current is None:
+        return None
+    return frame, current, frame.replaying
+
+
+def _moe_checkpoint_route_impl(
+    top_k_index: torch.Tensor, top_k_weights: torch.Tensor, grad_mode: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    # Resolved at call time: a reloaded copy of this module keeps the op registered by the first.
+    found = sys.modules[__name__]._checkpoint_route_eager(top_k_index, top_k_weights, grad_mode)
+    if found is None:
+        return top_k_index.clone(), top_k_weights.clone()
+    # Clone: Inductor may write later ops in place into this output, corrupting the stored routing.
+    return found[0].clone(), found[1].clone()
+
+
+def _moe_checkpoint_route_fake(top_k_index, top_k_weights, grad_mode):
+    return torch.empty_like(top_k_index), torch.empty_like(top_k_weights)
+
+
+def _register_moe_checkpoint_route_op():
+    name = "unsloth_zoo::moe_checkpoint_route"
+    existing = getattr(getattr(torch.ops, "unsloth_zoo", None), "moe_checkpoint_route", None)
+    if existing is not None:   # a reloaded copy of this module
+        return existing.default
+    # Host-side state: a CUDA graph replay would skip the body, so keep the op out of CUDA graphs.
+    kwargs = {}
+    tag = getattr(getattr(torch, "Tag", None), "cudagraph_unsafe", None)
+    if tag is not None and "tags" in inspect.signature(torch.library.custom_op).parameters:
+        kwargs["tags"] = (tag,)
+    op = torch.library.custom_op(name, mutates_args = (), **kwargs)(_moe_checkpoint_route_impl)
+    op.register_fake(_moe_checkpoint_route_fake)
+    return op
+
+
+_moe_checkpoint_route_op = _register_moe_checkpoint_route_op()
+
+
+def _blend_checkpoint_routing(top_k_index, top_k_weights, index, weights):
+    """Routing weights with the first pass's values and, where it is exact, the replay's gradient.
+
+    ``weights`` (first pass, no grad) give the values. A token whose replay picked the same expert set
+    (in any slot order) takes the replay's gradient, matched slot by slot: the same set under the same
+    normalization is the same differentiable function, so the gradient is exact. A token whose replay
+    picked a different set takes no router gradient: the replay's weights are normalized over experts
+    the loss never used, so their gradient would reach an expert the first pass did not select, and the
+    first pass's set has no differentiable weights here. Aligned [T, k] weights are matched per slot;
+    dense [T, E] weights line up already. When nothing changed (``index`` equals ``top_k_index``) the
+    values are bitwise ``top_k_weights`` and so is the gradient."""
+    if top_k_weights.shape == top_k_index.shape:
+        match = index.unsqueeze(-1) == top_k_index.unsqueeze(-2)          # [T, k, k]
+        same_set = match.any(-1).all(-1, keepdim = True)                   # [T, 1]
+        aligned = (match.to(top_k_weights.dtype) * top_k_weights.unsqueeze(-2)).sum(-1)
+        delta = aligned - aligned.detach()
+    else:
+        same_set = (index.sort(-1).values == top_k_index.sort(-1).values).all(-1, keepdim = True)
+        delta = top_k_weights - top_k_weights.detach()
+    return weights + torch.where(same_set, delta, torch.zeros_like(delta))
+
+
+def moe_checkpoint_routing(module, top_k_index, top_k_weights):
+    """The (top-k ids, routing weights) an MoE experts call must use.
+
+    Inside an Unsloth gradient-checkpoint replay these are the ids the first (no-grad) pass used,
+    so backward differentiates the routing that produced the loss. Everywhere else they are the
+    given tensors (eager: the same objects). Training mode only."""
+    if not isinstance(top_k_index, torch.Tensor) or not isinstance(top_k_weights, torch.Tensor) \
+            or not getattr(module, "training", False):
+        return top_k_index, top_k_weights
+    grad_mode = torch.is_grad_enabled()
+    if not torch.compiler.is_compiling():
+        found = _checkpoint_route_eager(top_k_index, top_k_weights, grad_mode)
+        if found is None:
+            return top_k_index, top_k_weights
+        index, weights = found
+    else:
+        index, weights = _moe_checkpoint_route_op(top_k_index, top_k_weights.detach(), grad_mode)
+    if not grad_mode:
+        return index, weights
+    return index, _blend_checkpoint_routing(top_k_index, top_k_weights, index, weights)
 
 
 def _detach_checkpoint_args(args):
@@ -790,7 +1180,8 @@ class Unsloth_Offloaded_Gradient_Checkpointer(torch.autograd.Function):
     def forward(ctx, forward_function, hidden_states, *args):
         ctx.device = hidden_states.device
         saved_hidden_states = hidden_states.to("cpu", non_blocking = True)
-        with torch.no_grad():
+        ctx._routing_frame = _new_checkpoint_routing_frame((hidden_states, *args))
+        with torch.no_grad(), _checkpoint_routing_scope(ctx._routing_frame, False):
             output = forward_function(hidden_states, *args)
         ctx.save_for_backward(saved_hidden_states)
         ctx.forward_function = forward_function
@@ -805,18 +1196,16 @@ class Unsloth_Offloaded_Gradient_Checkpointer(torch.autograd.Function):
         hidden_states = hidden_states.to(ctx.device, non_blocking = True).detach()
         hidden_states.requires_grad_(True)
         recompute_args, grad_holders = _detach_checkpoint_args(ctx.args)
-        with torch.enable_grad(), _gradient_checkpoint_recompute_marker():
+        with torch.enable_grad(), _gradient_checkpoint_recompute_marker(ctx.forward_function), \
+                _checkpoint_routing_scope(getattr(ctx, "_routing_frame", None), True):
             output = ctx.forward_function(hidden_states, *recompute_args)
-        # Layers that return a 1-tuple keep unpacking exactly as before. Layers
-        # that return the tensor itself (Qwen2-VL's vision block, and every
-        # transformers block since the tuple returns were retired) used to raise
-        # `ValueError: too many values to unpack` here, because forward() stored
-        # whatever the layer returned while backward() insisted on a 1-tuple.
+        # forward() stores whatever a layer returns, but backward() must unpack a 1-tuple;
+        # bare-tensor blocks (Qwen2-VL vision, later transformers) used to raise ValueError too many
+        # values to unpack.
         if isinstance(output, tuple):
             (output,) = output
         torch.autograd.backward(output, dY)
-        # Gradients for the extra inputs are returned to the engine instead of
-        # being left to accumulate as a side effect of the nested backward.
+        # Extra-input grads go back to the engine, not accumulate in the nested backward.
         return (None, hidden_states.grad,) + tuple(
             None if holder is None else holder.grad for holder in grad_holders
         )
@@ -831,7 +1220,8 @@ class Unsloth_Gradient_Checkpointer(torch.autograd.Function):
     @staticmethod
     @torch_amp_custom_fwd
     def forward(ctx, forward_function, hidden_states, *args):
-        with torch.no_grad():
+        ctx._routing_frame = _new_checkpoint_routing_frame((hidden_states, *args))
+        with torch.no_grad(), _checkpoint_routing_scope(ctx._routing_frame, False):
             output = forward_function(hidden_states, *args)
         ctx.save_for_backward(hidden_states)
         ctx.forward_function = forward_function
@@ -846,12 +1236,9 @@ class Unsloth_Gradient_Checkpointer(torch.autograd.Function):
         hidden_states = hidden_states.detach()
         hidden_states.requires_grad_(True)
         recompute_args, grad_holders = _detach_checkpoint_args(ctx.args)
-        with torch.enable_grad(), _gradient_checkpoint_recompute_marker():
+        with torch.enable_grad(), _gradient_checkpoint_recompute_marker(ctx.forward_function), \
+                _checkpoint_routing_scope(getattr(ctx, "_routing_frame", None), True):
             output = ctx.forward_function(hidden_states, *recompute_args)
-        # A layer may return the tensor itself (every transformers block since the tuple
-        # returns were retired), a 1-tuple, or several tensors: patch_gradient_checkpointing()
-        # routes every torch checkpoint call here, e.g. a chunked (log-prob, entropy) pair.
-        # Autograd hands one incoming grad per forward output; backprop the outputs that got one.
         outputs = output if isinstance(output, tuple) else (output,)
         pairs = [(o, g) for o, g in zip(outputs, dY)
                  if torch.is_tensor(o) and o.requires_grad and g is not None]
@@ -859,32 +1246,17 @@ class Unsloth_Gradient_Checkpointer(torch.autograd.Function):
             # As torch's reentrant checkpoint: nothing to backprop is an error, not a step with no gradients.
             raise RuntimeError("none of output has requires_grad=True, this checkpoint() is not necessary")
         torch.autograd.backward([o for o, _ in pairs], [g for _, g in pairs])
-        # Gradients for the extra inputs are returned to the engine instead of
-        # being left to accumulate as a side effect of the nested backward.
+        # Extra-input grads go back to the engine, not accumulate in the nested backward.
         return (None, hidden_states.grad,) + tuple(
             None if holder is None else holder.grad for holder in grad_holders
         )
 pass
 
 
-# @torch._disable_dynamo
-# def unsloth_offloaded_gradient_checkpoint(function, *args, use_reentrant = None, **kwargs):
-#     return Unsloth_Offloaded_Gradient_Checkpointer.apply(function, *args)
-# pass
 
 
-# Keywords that belong to the checkpoint machinery itself rather than to the
-# wrapped function. The Unsloth reentrant checkpointers below never honoured
-# them, and that is deliberately left as-is so callers passing only these see
-# exactly today's behaviour. What must NOT happen is binding one of them onto
-# the wrapped block: the block has no such parameter and raises TypeError, so a
-# call that works against unpatched torch would start failing the moment Unsloth
-# swaps torch.utils.checkpoint.checkpoint out from under it.
-#
-# `early_stop` is the one that was missing: torch grew it as a per-call keyword
-# (present on 2.10 and 2.13 here) and documents it as ignored when
-# use_reentrant = True - which is exactly what these shims force - so dropping
-# it is the faithful behaviour.
+# Checkpoint-only keywords the reentrant shims ignore to keep behaviour; binding one to the wrapped
+# block raises TypeError; early_stop (torch 2.10, 2.13) is ignored when use_reentrant=True.
 _TORCH_CHECKPOINT_KEYWORDS_LITERAL = frozenset({
     "preserve_rng_state",
     "context_fn",
@@ -1012,12 +1384,27 @@ def _pristine_for_compiled_checkpoint(use_reentrant, kwargs):
 pass
 
 
+NO_GRAD_CHECKPOINT_STATS = collections.Counter()   # checkpoint calls run directly under grad off
+
+
+def _call_without_checkpoint(function, *args):
+    """Grad off records no graph, so run the block directly: skips the offload copy, routing /
+    attention frames and layer counters (GRPO / DPO ref logps, eval under no_grad)."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    NO_GRAD_CHECKPOINT_STATS["calls"] += 1
+    with _checkpoint_routing_scope(None, False), saved_attention_scope(None, False):
+        return function(*args)
+pass
+
+
 @torch._disable_dynamo
 def unsloth_gradient_checkpoint(function, *args, use_reentrant = None, **kwargs):
     pristine = _pristine_for_compiled_checkpoint(use_reentrant, kwargs)
     if pristine is not None:
         return pristine(function, *args, use_reentrant = False, **kwargs)
     function, tensor_args = _bind_checkpoint_kwargs(function, kwargs)
+    if not torch.is_grad_enabled():
+        return _call_without_checkpoint(function, *args, *tensor_args)
     return Unsloth_Gradient_Checkpointer.apply(function, *args, *tensor_args)
 pass
 
@@ -1031,16 +1418,30 @@ _UNSLOTH_CKPT_SHIM_NAMES = frozenset({
 
 
 def _capture_pristine_checkpoint_once():
-    # Stash the genuine torch.utils.checkpoint.checkpoint the first time we patch, before any
-    # shim stacks. The per-patch _old_checkpoint is module-level, so a second patch overwrites
-    # it with the first shim and the pristine fn becomes unreachable. Consumers that must force
-    # use_reentrant=False (e.g. the Gemma-4 KV-sharing fix) read this set-once ref instead.
+    # Stash torch's checkpoint on first patch only: a second patch overwrites _old_checkpoint with
+    # the shim, losing it; the Gemma-4 KV-sharing fix reads it to force use_reentrant=False.
     ck = torch.utils.checkpoint
     if getattr(ck, "_unsloth_pristine_checkpoint", None) is not None:
         return
     current = getattr(ck, "checkpoint", None)
     if current is not None and getattr(current, "__name__", "") not in _UNSLOTH_CKPT_SHIM_NAMES:
         ck._unsloth_pristine_checkpoint = current
+
+
+def _torch_checkpoint():
+    """torch's own checkpoint, looked up per call. Smart gradient checkpointing replaces
+    torch.utils.checkpoint.checkpoint with unsloth_checkpoint, which forces the reentrant, CPU-offloading
+    UnslothCheckpointFunction: a chunk loop inside a decoder layer would offload every chunk, advance the
+    per-layer offload counters, and drop the grads of parameters the chunk only reaches through a closure."""
+    ck = torch.utils.checkpoint
+    for func in (
+        getattr(ck, "_unsloth_pristine_checkpoint", None),
+        ck.checkpoint,
+        getattr(ck, "_old_checkpoint", None),
+    ):
+        if getattr(func, "__module__", None) == ck.__name__:
+            return func
+    return ck.checkpoint
 
 
 def patch_unsloth_gradient_checkpointing():
@@ -1068,9 +1469,7 @@ pass
 
 
 def _bind_transformers_checkpoint(shim):
-    # Remember the binding transformers had immediately before, which need not be torch's
-    # function (a caller's own wrapper) and may be another Unsloth shim when patches stack.
-    # One slot, like torch.utils.checkpoint._old_checkpoint, so the two stay in step on unpatch.
+    # Keep transformers' prior checkpoint (maybe a wrapper) like _old_checkpoint for unpatch.
     import transformers.modeling_utils
     current = getattr(transformers.modeling_utils, "checkpoint", None)
     if current is not shim:
@@ -1100,6 +1499,7 @@ def unpatch_unsloth_gradient_checkpointing():
         del torch.utils.checkpoint._old_checkpoint
     pass
     _restore_transformers_checkpoint(unsloth_offloaded_gradient_checkpoint)
+    release_saved_attention_host_pool()
 pass
 
 
@@ -1110,6 +1510,7 @@ def unpatch_gradient_checkpointing():
         del torch.utils.checkpoint._old_checkpoint
     pass
     _restore_transformers_checkpoint(unsloth_gradient_checkpoint)
+    release_saved_attention_host_pool()
 pass
 
 
@@ -1119,7 +1520,6 @@ from torch.utils.checkpoint import (
     _get_autocast_kwargs,
     _get_device_module,
     get_device_states,
-    # set_device_states,
     detach_variable,
     contextlib,
     DefaultDeviceType,
@@ -1379,10 +1779,12 @@ pass
 
 CPU_BUFFERS = []
 CPU_INDEX = None
+# None until initialize_unsloth_gradient_checkpointing runs (and again after unpatching): the "initialized"
+# sentinel. CPU_BUFFERS cannot be one, it stays [] on purpose when every device keeps its inputs.
+GPU_BUFFERS = None
 GPU_BUFFER_DTYPE = None
 
-# CPU_BUFFERS slots are leased per checkpoint until its backward, so 1F1B schedules (two forwards
-# then two backwards) never reuse a pending slot. Lowest free slot first keeps 1F1B-free runs unchanged.
+# Slots are leased until their backward so 1F1B never reuses a pending one; lowest free first.
 _FREE_CPU_SLOTS = []    # min-heap of returned slot indices
 _CPU_SLOT_TOP = 0       # slots [0, _CPU_SLOT_TOP) have been handed out at least once
 _CPU_SLOT_EPOCH = 0     # bumped by every pool reset; a lease from an older epoch is ignored
@@ -1425,7 +1827,7 @@ pass
 
 class _CpuSlotLease:
     """One CPU_BUFFERS slot held by an offloaded checkpoint until its backward has read it."""
-    __slots__ = ("index", "epoch", "device", "stream")
+    __slots__ = ("index", "epoch", "device", "stream", "slot")
 
     def __init__(self, device = None, stream = None):
         global _CPU_SLOT_TOP
@@ -1442,6 +1844,7 @@ class _CpuSlotLease:
         if self.index is None:
             self.index = _CPU_SLOT_TOP
             _CPU_SLOT_TOP += 1
+        self.slot = self.index
         self.epoch = _CPU_SLOT_EPOCH
         self.device, self.stream = device, stream
         fence = _SLOT_FENCES.pop(self.index, None)
@@ -1450,6 +1853,11 @@ class _CpuSlotLease:
 
     def release(self, ctx = None):
         index, self.index = self.index, None
+        if index is None and ctx is not None and self.stream is not None and self.epoch == _CPU_SLOT_EPOCH:
+            # A retained graph's next backward reloads the slot again: fence that reload, not the first.
+            holder = _SLOT_HOLDERS.get(self.slot) or _RETAINED_SLOTS.get(self.slot)
+            if holder is not None and holder() is ctx:
+                _SLOT_FENCES[self.slot] = (self.device, self.stream.record_event())
         if index is not None and self.epoch == _CPU_SLOT_EPOCH:
             if self.stream is not None:
                 _SLOT_FENCES[index] = (self.device, self.stream.record_event())
@@ -1472,6 +1880,7 @@ def initialize_unsloth_gradient_checkpointing(dtype = None):
     global FP32_OFFLOAD_EXACT, FP32_OFFLOAD_MODE
     FP32_OFFLOAD_MODE = _fp32_offload_mode()
     FP32_OFFLOAD_EXACT = FP32_OFFLOAD_MODE == "exact"
+    _maybe_enable_exact_pinned()
     global GC_PREFETCH
     GC_PREFETCH = os.environ.get("UNSLOTH_GC_PREFETCH", "0") == "1"
     _reset_gc_prefetch_state()
@@ -1492,15 +1901,16 @@ def initialize_unsloth_gradient_checkpointing(dtype = None):
     global BUFFER_EVENTS_B
     global NEXT_BUFFER_SLOT
     _release_pool_pinned()
+    release_saved_attention_host_pool()
     _reset_pinned_cap()
     CPU_BUFFERS = []
     CPU_INDEX = 0
     _reset_cpu_slots()
+    _KEEP_BUDGET.clear()
 
     if dtype is None:
         if DEVICE_TYPE == "cuda":
-            # Every visible device, as the HIP probe does: a device_map can put layers
-            # on a pre-Ampere card next to an Ampere device 0.
+            # Check visible GPUs: device_map can put pre-Ampere layers beside Ampere device 0.
             from .device_type import _visible_cuda_capabilities
             SUPPORTS_BFLOAT16 = all(major >= 8 for major, _ in _visible_cuda_capabilities())
         elif DEVICE_TYPE == "hip":
@@ -1522,16 +1932,18 @@ def initialize_unsloth_gradient_checkpointing(dtype = None):
         dtype = torch.bfloat16 if SUPPORTS_BFLOAT16 else torch.float16
     pass
 
-    # Re-probe: an earlier model in this process may have tripped the fallback. Clear
-    # the warning latch too, otherwise a second model falls back silently.
+    # Re-probe and clear the warning latch, or a second model falls back silently.
     global PINNED_MEMORY_AVAILABLE
     global _WARNED_ABOUT_PINNED_MEMORY
     PINNED_MEMORY_AVAILABLE = True
     _WARNED_ABOUT_PINNED_MEMORY = False
-    with _no_inference_mode():
-        for i in range(INITIAL_CPU_BUFFER_COUNT):
-            x = _new_host_buffer(INITIAL_CPU_BUFFER_SIZE, dtype)
-            CPU_BUFFERS.append(x)
+    # Every visible device keeps its inputs: no slot is ever leased, so skip the pinned pool (it grows on demand).
+    keep = _keep_on_device_indices()
+    if not (keep and len(keep) >= _visible_device_count()):
+        with _no_inference_mode():
+            for i in range(INITIAL_CPU_BUFFER_COUNT):
+                x = _new_host_buffer(INITIAL_CPU_BUFFER_SIZE, dtype)
+                CPU_BUFFERS.append(x)
     pass
 
     global GPU_BUFFER_DTYPE
@@ -1548,8 +1960,7 @@ def initialize_unsloth_gradient_checkpointing(dtype = None):
     else:
         GPU_BUFFERS_B = _PerDeviceSlots(n_gpus, _new_gpu_buffer)
         USE_DOUBLE_BUFFER = False # enabled after first pass if CUDA free memory > DOUBLE_BUFFER_HEADROOM
-        # Per-buffer events prevent double-buffering races; each tracks
-        # when compute on that buffer finishes. Bound to a device on first record.
+        # Per-buffer events prevent double-buffer races; bound to a device on first record.
         event_ctor = _double_buffer_event_ctor()
         BUFFER_EVENTS_A = tuple([event_ctor() for _ in range(n_gpus)])
         BUFFER_EVENTS_B = tuple([event_ctor() for _ in range(n_gpus)])
@@ -1571,6 +1982,14 @@ pass
 
 
 class UnslothCheckpointFunction(torch.autograd.Function):
+
+    @classmethod
+    def apply(cls, run_function, preserve_rng_state, *args):
+        # Also installed as torch.utils.checkpoint.CheckpointFunction, so pre-bound torch checkpoints land here.
+        if not torch.is_grad_enabled() and not torch.compiler.is_compiling():
+            return _call_without_checkpoint(run_function, *args)
+        return super().apply(run_function, preserve_rng_state, *args)
+    pass
 
     @staticmethod
     def forward(ctx, run_function, preserve_rng_state, *args):
@@ -1642,7 +2061,8 @@ class UnslothCheckpointFunction(torch.autograd.Function):
 
                     global MINIMUM_SIZE
                     global CPU_INDEX
-                    if new_size > MINIMUM_SIZE and ((CURRENT_GC_INDEX != LAST_GC_INDEX) or FIRST_PASS):
+                    if new_size > MINIMUM_SIZE and ((CURRENT_GC_INDEX != LAST_GC_INDEX) or FIRST_PASS) and \
+                            not _keeps_on_device(arg.device.index, new_size):
                         use_gpu_buffer = True
                         global CPU_BUFFERS
                         global GPU_BUFFERS
@@ -1661,6 +2081,7 @@ class UnslothCheckpointFunction(torch.autograd.Function):
                         # New graph. Host slots are not rewound: pending graphs keep theirs.
                         if BACKWARD_PASS:
                             BACKWARD_PASS = False
+                            _flush_outgrown_blocks()
                             # A new graph: earlier prefetch descriptors and slot records are stale.
                             global OFFLOAD_GENERATION
                             OFFLOAD_GENERATION += 1
@@ -1776,7 +2197,10 @@ class UnslothCheckpointFunction(torch.autograd.Function):
         pass
         if ctx._requires_gradient: ctx.save_for_backward(*tensor_inputs)
 
-        with torch.no_grad():
+        ctx._routing_frame = _new_checkpoint_routing_frame(args) if ctx._requires_gradient else None
+        ctx._attention_frame = new_saved_attention_frame(args) if ctx._requires_gradient else None
+        with torch.no_grad(), _checkpoint_routing_scope(ctx._routing_frame, False), \
+                saved_attention_scope(ctx._attention_frame, False):
             outputs = run_function(*args)
 
         if use_gpu_buffer: MAIN_STREAM.wait_stream(EXTRA_STREAM)
@@ -1909,7 +2333,9 @@ class UnslothCheckpointFunction(torch.autograd.Function):
                 detached_inputs[0] = x
             pass
 
-            with torch.enable_grad(), device_autocast_ctx, torch.amp.autocast("cpu", **ctx.cpu_autocast_kwargs), _gradient_checkpoint_recompute_marker():  # type: ignore[attr-defined]
+            with torch.enable_grad(), device_autocast_ctx, torch.amp.autocast("cpu", **ctx.cpu_autocast_kwargs), _gradient_checkpoint_recompute_marker(ctx.run_function), \
+                    _checkpoint_routing_scope(getattr(ctx, "_routing_frame", None), True), \
+                    saved_attention_scope(getattr(ctx, "_attention_frame", None), True):  # type: ignore[attr-defined]
                 outputs = ctx.run_function(*detached_inputs)
             pass
         pass
@@ -1976,7 +2402,7 @@ pass
 def _new_offload_stats():
     stats = {"pinned": 0, "pageable": 0, "kept": 0, "prefetched": 0, "prefetch_hits": 0, "forwards": 0,
              "offloaded": 0, "offloaded_bytes": 0, "restored": 0, "restored_bytes": 0, "prefetched_bytes": 0}
-    for reason in ("small", "expanded"):
+    for reason in ("small", "expanded", "unified"):
         stats["kept_" + reason] = 0
         stats["kept_" + reason + "_bytes"] = 0
     return stats
@@ -2069,6 +2495,8 @@ class NonReentrantActivationOffloader:
         except ValueError:
             self.max_inflight = default_inflight
         self.min_bytes = _env_nonnegative_int("UNSLOTH_GC_OFFLOAD_MIN_BYTES", GC_OFFLOAD_MIN_BYTES)
+        # Device indices on unified memory: their saved inputs stay put (see _keep_on_device_indices).
+        self.keep_on_device = _keep_on_device_indices()
         self.inflight = {}
         self.d2h_streams = {}
         self.h2d_streams = {}
@@ -2240,8 +2668,17 @@ class NonReentrantActivationOffloader:
     pass
 
     def pack(self, x):
-        if not x.requires_grad or self._on_host(x):
+        if not x.requires_grad:
             return None, x
+        if self._on_host(x):
+            # Detached like the keep branches below: a CPU op saving its own output would hold itself.
+            return None, x.detach()
+        # Traced: offload as before (the budget check reads allocator state).
+        if self.keep_on_device and x.device.index in self.keep_on_device and not _is_compiling():
+            nbytes = x.numel() * x.element_size()
+            if _keeps_on_device(x.device.index, nbytes):
+                self._keep("unified", nbytes)
+                return None, x.detach()
         if _is_compiling():
             # Traced: no size or storage checks, which would add guards on symbolic shapes.
             return x.device, x.to("cpu", non_blocking = True)
@@ -2507,6 +2944,8 @@ def unsloth_checkpoint(
                 "Passing `context_fn` or `debug` is only supported when "
                 "use_reentrant=False."
             )
+        if not torch.is_grad_enabled():
+            return _call_without_checkpoint(function, *args)
         return UnslothCheckpointFunction.apply(function, preserve, *args)
     else:
         gen = _checkpoint_without_reentrant_generator(
@@ -2542,11 +2981,15 @@ def patch_unsloth_smart_gradient_checkpointing(dtype = None):
     # torch.utils.checkpoint may already be patched while this one is not.
     import transformers.modeling_utils
     transformers.modeling_utils.checkpoint = unsloth_checkpoint
+    # Configuration only: which devices keep anything is decided per checkpoint frame.
+    if save_attention_requested():
+        patch_transformers_saved_attention()
 pass
 
 
 def unpatch_unsloth_smart_gradient_checkpointing():
     # All Unsloth Zoo code licensed under LGPLv3
+    release_saved_attention_host_pool()
     if (torch.utils.checkpoint.CheckpointFunction.__name__ == "UnslothCheckpointFunction") and \
         hasattr(torch.utils.checkpoint, "_old_CheckpointFunction"):
 
@@ -2624,9 +3067,10 @@ def reset_unsloth_gradient_checkpointing_buffers():
     global BUFFER_EVENTS_A
     global BUFFER_EVENTS_B
 
+    # GPU_BUFFERS is the "initialized" sentinel. An empty CPU_BUFFERS is a valid initialized pool (every
+    # device keeps its inputs), and its run state (first pass, last checkpoint index) still has to be reset.
+    release_saved_attention_host_pool()
     if CPU_BUFFERS is None or GPU_BUFFERS is None:
-        return
-    if len(CPU_BUFFERS) == 0:
         return
 
     _release_pool_pinned(INITIAL_CPU_BUFFER_COUNT)
@@ -2705,12 +3149,13 @@ def unsloth_offloaded_gradient_checkpoint(function, *args, use_reentrant = None,
     pristine = _pristine_for_compiled_checkpoint(use_reentrant, kwargs)
     if pristine is not None:
         return pristine(function, *args, use_reentrant = False, **kwargs)
-    # Not `len(...) == 0`: unpatch_unsloth_smart_gradient_checkpointing sets CPU_BUFFERS
-    # to None, which is the state this shim normally starts from, and len(None) raises.
-    if not CPU_BUFFERS:
-        initialize_unsloth_gradient_checkpointing(args[0].dtype)
     preserve = kwargs.pop("preserve_rng_state", True)
     function, tensor_args = _bind_checkpoint_kwargs(function, kwargs)
+    if not torch.is_grad_enabled():
+        return _call_without_checkpoint(function, *args, *tensor_args)
+    # Test None, not emptiness: CPU_BUFFERS stays [] when all devices keep inputs (by design).
+    if CPU_BUFFERS is None or GPU_BUFFERS is None:
+        initialize_unsloth_gradient_checkpointing(args[0].dtype)
     return UnslothCheckpointFunction.apply(function, preserve, *args, *tensor_args)
 
 # Unsloth Zoo - Utilities for Unsloth

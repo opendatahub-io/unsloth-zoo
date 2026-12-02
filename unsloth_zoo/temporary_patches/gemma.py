@@ -52,9 +52,8 @@ _UNSLOTH_FLEX_ATTENTION_DISABLED = os.environ.get("UNSLOTH_ENABLE_FLEX_ATTENTION
 
 
 def _storage_only_float_dtypes():
-    """Float8 dtypes are storage formats, not compute dtypes: is_floating_point is True, but transformers' FP8Linear /
-    FbgemmFp8Linear take bfloat16 or float16 and do their own scaled quantization; looked up by name so a torch that
-    predates one (or adds one) neither raises nor stops excluding it."""
+    """Float8 dtypes are storage formats, not compute (is_floating_point is True); looked up by name
+    so a torch missing or adding one neither raises nor stops excluding it."""
     names = ("float8_e4m3fn", "float8_e4m3fnuz", "float8_e5m2", "float8_e5m2fnuz",
              "float8_e8m0fnu")
     return frozenset(
@@ -67,9 +66,8 @@ _STORAGE_ONLY_FLOAT_DTYPES = _storage_only_float_dtypes()
 
 
 def _linear_boundary_dtype(module, *attr_names):
-    """Dtype the projections expect, read from the first float weight that does the multiply (a hard-coded float16
-    breaks full-finetune fp32 weights); quant_state weights never answer, since their dtype is only the
-    bnb_4bit_quant_storage; None means leave the activation alone, not float16."""
+    """Projection dtype from the first float weight (hard-coded fp16 breaks fp32); quant_state
+    weights skipped (dtype is only bnb_4bit_quant_storage); None means no cast, not fp16."""
     for name in attr_names:
         module_or_param = getattr(module, name, None)
         if module_or_param is None: continue
@@ -93,8 +91,7 @@ pass
 
 
 def _to_forced_output_dtype(x, dtype):
-    """Downcasts a forced float32 reduction before its output projection; None means float16, not identity: on 4bit
-    QLoRA nothing answers and Linear4bit echoes the input dtype. Kept separate from _to_boundary_dtype."""
+    """Forced fp32 output downcast; None means float16 since 4bit QLoRA echoes the input dtype."""
     if dtype is None: dtype = torch.float16
     if x.dtype == dtype: return x
     return x.to(dtype)
@@ -102,8 +99,7 @@ pass
 
 
 def _publish_boundary_helpers(modeling_module):
-    """Publish the boundary helpers into transformers' modeling_gemma3: compiled forwards are rebuilt from source and
-    import free names from there, else NameError on first run."""
+    """Publish helpers to modeling_gemma3: compiled forwards import free names, else NameError."""
     publish_to_modeling_module(
         modeling_module,
         _linear_boundary_dtype  = _linear_boundary_dtype,
@@ -113,9 +109,7 @@ def _publish_boundary_helpers(modeling_module):
 pass
 
 
-# The Gemma 3 classes are shared by every live Gemma 3 model, and these patches follow
-# UNSLOTH_FORCE_FLOAT32, which each load resets. A load of another family (its types named in
-# UNSLOTH_MODEL_NAME) must not repatch them under a live fp16 or bf16 Gemma 3 model.
+# Other-family loads (UNSLOTH_MODEL_NAME) must not repatch Gemma 3 classes shared with live models.
 _GEMMA3_FAMILY = re.compile(r"(?<![a-z0-9])(gemma3|gemma3_text|shieldgemma2)(?![a-z0-9])")
 
 
@@ -125,8 +119,7 @@ def _other_family_load():
 pass
 
 
-# Forced float32 patches with no generic counterpart: stash the original once (a re-stash
-# would record our own forward) so a later flag "0" load can undo them.
+# Stash the original once (a re-stash records our forward) so a later flag "0" load can undo it.
 def _patch_forced_float32(target_obj, attr_name, new_func, **kwargs):
     stashed = _get_unique_storage_name(target_obj, attr_name) in vars(target_obj)
     return patch_function(target_obj, attr_name, new_func, store_original = not stashed, **kwargs)
@@ -192,6 +185,22 @@ def _gemma3_rms_norm(x, weight, eps, out_dtype):
     return output_fp32.to(out_dtype)
 
 
+def _gemma3_prepare_compile(prepare):
+    """Compile prepare() with emulate_precision_casts (when supported) so no-grad calls round like grad calls."""
+    from packaging.version import Version
+    from .common import UNSLOTH_COMPILE_DISABLE, _compile_or_fall_back, torch_compile_options
+    try:
+        import torch._inductor.config as inductor_config
+        # torch 2.6 has emulate_precision_casts but its value range analysis rejects it; require 2.7.
+        exact = hasattr(inductor_config, "emulate_precision_casts") and Version(Version(torch.__version__).base_version) >= Version("2.7.0")
+    except Exception:
+        exact = False
+    if UNSLOTH_COMPILE_DISABLE or not exact or os.environ.get("UNSLOTH_GEMMA3_PREPARE_EXACT_CASTS", "1") == "0":
+        return torch_compile(prepare, fullgraph = True, dynamic = True)
+    options = {**torch_compile_options, "emulate_precision_casts": True}
+    return _compile_or_fall_back(prepare, fullgraph = True, dynamic = True, options = options)
+
+
 def _make_gemma3_attn_forwards(forward_function, has_cache_position):
     """Build the past_key_value / past_key_values forward variants."""
     functions = []
@@ -224,15 +233,13 @@ def _fix_double_bos_and_pad(
     return_mm_token_type_ids, padding, padding_side, return_tensors,
     max_length = None, pad_to_multiple_of = None, model_max_length = None,
 ):
-    # Gemma3 doubles BOS (chat template plus tokenizer): strip the duplicate per row and in every per-token field, then
-    # re-pad so ragged rows stack; honours do_not_pad, max_length, model max, pad_to_multiple_of and return_tensors=None
-    # lists.
+    # Gemma3 doubles BOS (chat template + tokenizer): strip per row and per-token fields, re-pad;
+    # honours do_not_pad, max_length, model max, pad_to_multiple_of, return_tensors=None lists.
     n_rows = len(text_inputs["input_ids"])
     input_lens = [len(x) for x in text_inputs["input_ids"]]
     double_bos = [bos_token_id, bos_token_id]
     strip = [x[:2] == double_bos for x in text_inputs["input_ids"]]
-    # Only fields whose rows match input_ids row lengths are token aligned, keeping other outputs out of the per-row
-    # strip/pad; overflowing_tokens is excluded by name since a tail can match a row length.
+    # Only input_ids-length fields are per-token; overflowing_tokens is excluded by name.
     non_aligned = {"overflowing_tokens", "overflow_to_sample_mapping", "num_truncated_tokens", "length"}
     per_token_keys = [
         k for k, v in text_inputs.items()
@@ -272,11 +279,23 @@ def _fix_double_bos_and_pad(
 pass
 
 
+def _resolve_Gemma3ProcessorKwargs():
+    """Use real Gemma3ProcessorKwargs (has Gemma 3 _defaults) for 4.57.6-5.22; else
+    ProcessingKwargs, avoiding the 5.23+ alias that warns on every access; 5.29 removes it."""
+    import transformers.models.gemma3.processing_gemma3 as processing_gemma3
+    kwargs_class = vars(processing_gemma3).get("Gemma3ProcessorKwargs", None)
+    if kwargs_class is not None:
+        return kwargs_class
+    from transformers.processing_utils import ProcessingKwargs
+    return ProcessingKwargs
+pass
+
+
 def patch_Gemma3Processor():
     import re
     try:
         import transformers.models.gemma3.processing_gemma3
-        from transformers.models.gemma3.processing_gemma3 import Gemma3ProcessorKwargs
+        Gemma3ProcessorKwargs = _resolve_Gemma3ProcessorKwargs()
         from transformers.image_utils import make_nested_list_of_images
         from transformers.feature_extraction_utils import BatchFeature
         from transformers.utils import to_py_obj
@@ -323,6 +342,9 @@ def patch_Gemma3Processor():
         elif not isinstance(text, list) and not isinstance(text[0], str):
             raise ValueError("Invalid input text. Please provide a string, or a list of strings")
 
+        # transformers >= 5.18 apply_chat_template asks for these to realign assistant masks past expanded images.
+        return_text_replacement_offsets = output_kwargs["text_kwargs"].pop("return_text_replacement_offsets", False)
+        text_replacement_offsets = [[] for _ in text] if isinstance(text, list) else []
         image_inputs = {}
         if images is not None:
             # batched_images = make_nested_list_of_images(images)
@@ -337,37 +359,65 @@ def patch_Gemma3Processor():
                     f"Received inconsistently sized batches of images ({len(batched_images)}) and text ({len(text)})."
                 )
 
-            # Replace image tokens by the full expanded sequence
+            # Replace each image token by its full expanded sequence (plus Pan-and-Scan crops), in one pass so the
+            # original and expanded char spans can be reported like upstream's get_text_with_replacements.
             batch_num_crops = to_py_obj(image_inputs.pop("num_crops"))
-            text_with_crops = text
-            for batch_idx, (prompt, images_for_item, num_crops_for_item) in enumerate(zip(text, batched_images, batch_num_crops)):
-                image_indexes = [m.start() for m in re.finditer(self.boi_token, prompt)]
+            text_replacement_offsets = [[] for _ in text]
+            boi_pattern = re.escape(self.boi_token)
+            expanded_text = []
+            # num_crops is per row, or flattened per image when rows hold different image counts: never drop a row.
+            flat_crops = batch_num_crops if isinstance(batch_num_crops, (list, tuple)) else [batch_num_crops]
+            if len(flat_crops) != len(text):
+                row_crops, first = [], 0
+                for images_for_item in batched_images:
+                    row_crops.append(list(flat_crops[first : first + len(images_for_item)]))
+                    first += len(images_for_item)
+                flat_crops = row_crops
+            for batch_idx, (prompt, images_for_item) in enumerate(zip(text, batched_images)):
+                num_crops_for_item = flat_crops[batch_idx] if batch_idx < len(flat_crops) else []
+                matches = list(re.finditer(boi_pattern, prompt))
 
-                if len(images_for_item) != len(image_indexes):
+                if len(images_for_item) != len(matches):
                     raise ValueError(
-                        f"Prompt contained {len(image_indexes)} image tokens but received {len(images_for_item)} images."
+                        f"Prompt contained {len(matches)} image tokens but received {len(images_for_item)} images."
                     )
 
                 iterable_num_crops = num_crops_for_item
 
                 if isinstance(num_crops_for_item, int):
-                    if len(image_indexes) > 0:
-                        iterable_num_crops = [num_crops_for_item] + [0] * (len(image_indexes) - 1)
+                    if len(matches) > 0:
+                        iterable_num_crops = [num_crops_for_item] + [0] * (len(matches) - 1)
                     else:
                         iterable_num_crops = []
+                iterable_num_crops = list(iterable_num_crops)
 
-                # Insert additional image tokens for Pan-and-Scan crops
-                for num, idx in reversed(list(zip(iterable_num_crops, image_indexes))):
+                pieces, offsets, last, gained = [], [], 0, 0
+                for k, m in enumerate(matches):
+                    num = iterable_num_crops[k] if k < len(iterable_num_crops) else 0
                     if isinstance(num, int) and num > 0:
-                        formatted_image_text = (
-                            f"Here is the original image {self.boi_token} and here are some crops to help you see better "
-                            + " ".join([self.boi_token] * num)
+                        # Pan-and-Scan: the original image followed by its crops
+                        replacement = (
+                            f"Here is the original image {self.full_image_sequence} and here are some crops to help you see better "
+                            + " ".join([self.full_image_sequence] * num)
                         )
-                        prompt = prompt[:idx] + formatted_image_text + prompt[idx + len(self.boi_token) :]
-                        text_with_crops[batch_idx] = prompt
-
-            # Expand placeholder image tokens to the full image token sequence
-            text = [prompt.replace(self.boi_token, self.full_image_sequence) for prompt in text]
+                    else:
+                        replacement = self.full_image_sequence
+                    start, end = m.span()
+                    pieces.append(prompt[last:start])
+                    pieces.append(replacement)
+                    offsets.append({
+                        "type": "image",
+                        "span": (start, end),
+                        "new_span": (start + gained, start + gained + len(replacement)),
+                        "text": m.group(),
+                        "replacement": replacement,
+                    })
+                    gained += len(replacement) - (end - start)
+                    last = end
+                pieces.append(prompt[last:])
+                expanded_text.append("".join(pieces))
+                text_replacement_offsets[batch_idx] = offsets
+            text = expanded_text
 
         return_tensors = output_kwargs["text_kwargs"].pop("return_tensors", None)
         # text_inputs = self.tokenizer(text=text, **output_kwargs["text_kwargs"], return_tensors="np")
@@ -397,7 +447,11 @@ def patch_Gemma3Processor():
             pad_to_multiple_of = output_kwargs["text_kwargs"].get("pad_to_multiple_of", None),
             model_max_length = _mml,
         )
-        return BatchFeature(data={**text_inputs, **image_inputs}, tensor_type=return_tensors)
+        out = BatchFeature(data={**text_inputs, **image_inputs}, tensor_type=return_tensors)
+        if return_text_replacement_offsets:
+            # Set after tensor conversion: a list of dicts per row is not a tensor.
+            out["text_replacement_offsets"] = text_replacement_offsets
+        return out
     pass
 
     if has_videos or has_audio:
@@ -526,6 +580,9 @@ def patch_Gemma3TextScaledWordEmbedding():
             weight = self.weight,
             padding_idx = self.padding_idx,
         )
+        # Forced float32 loads never keep bf16 weights; a bf16 one is a model loaded outside Unsloth in this process.
+        if self.weight.dtype == torch.bfloat16:
+            return input_embeds * self.embed_scale.to(self.weight.dtype)
         return input_embeds.to(torch.float32) * self.embed_scale
     pass
     _patch_forced_float32(transformers.models.gemma3.modeling_gemma3.Gemma3TextScaledWordEmbedding, "forward", forward, fullgraph = True)
@@ -579,11 +636,20 @@ def patch_Gemma3RMSNorm():
         flatten_for_elementwise_norm = flatten_for_elementwise_norm,
         unwrap_norm_weight           = unwrap_norm_weight,
         _gemma3_rms_norm_float32     = _gemma3_rms_norm_float32,
+        _gemma3_rms_norm_generic     = _gemma3_rms_norm_generic,
     )
 
     def forward(self, x): # x can be fp32 (from embeddings) or fp16 (from MLP/Attn)
         x_2d, shape = flatten_for_elementwise_norm(x)
-        out = _gemma3_rms_norm_float32(x_2d, unwrap_norm_weight(self.weight), self.eps)
+        weight = unwrap_norm_weight(self.weight)
+        # A forced float32 load leaves norm weights fp16, or fp32 pinned by `_pre_set_compute_dtype`
+        # (UNSLOTH_HIGH_PRECISION_LAYERNORM, set for every Gemma 3 load). Any other norm belongs to a model
+        # loaded without Unsloth later in this process; the class patch is global, so it keeps the input
+        # dtype as transformers does (else fp16 meets its bf16 / fp32 lm_head).
+        if weight.dtype == torch.float16 or getattr(self, "_pre_set_compute_dtype", None) is torch.float32:
+            out = _gemma3_rms_norm_float32(x_2d, weight, self.eps)
+        else:
+            out = _gemma3_rms_norm_generic(x_2d, weight, self.eps)
         return out.reshape(shape)
     pass
     # No `fullgraph`: the kernel is the compiled unit; compiling this wrapper too
@@ -736,7 +802,7 @@ def patch_Gemma3Attention():
             attn_mask_for_sdpa,
         )
     pass
-    prepare = torch_compile(prepare, fullgraph = True, dynamic = True)
+    prepare = _gemma3_prepare_compile(prepare)
 
     def forward_function(
         self,
@@ -990,7 +1056,7 @@ def patch_Gemma3Attention_generic():
         )
     pass
     # We must patch RMSNorm as well since q_norm, k_norm can't be traced correctly!
-    prepare = torch_compile(prepare, fullgraph = True, dynamic = True)
+    prepare = _gemma3_prepare_compile(prepare)
 
     def forward_function(
         self,

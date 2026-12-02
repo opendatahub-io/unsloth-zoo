@@ -15,7 +15,8 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Affine `x @ W^T` on stock packed weights: small-row 4/8-bit qmm for Apple GPUs without stock NAX kernels,
-multi-row qmv whose rows match one-row stock calls bit for bit, and row-invariant lane qmm."""
+multi-row qmv whose rows match one-row stock calls bit for bit, row-invariant lane qmm, and the dense training route
+for frozen projections."""
 
 import functools
 import hashlib
@@ -239,14 +240,19 @@ def simd_qmm(x, w, scales, biases, group_size, bits):
     return _simd_qmm_launch(M, w.shape[0], K, group_size, bits, x.dtype)(inputs = [x, w, scales, biases])[0]
 
 
-# `nax._QMM_ROWS_BY_GPU` format; measured on an M3 Max, used for every generation.
-_SIMD_QMM_ROWS = ((4, None, 1 << 23, 7168, 3, 24), (4, None, 1 << 24, 65536, 3, 24), (4, None, 1 << 24, None, 3, 16),
-                  (8, None, 1 << 23, None, 3, 16))
+# (bits, group size|None, min weights, max N|None, min rows, max rows), first match wins; measured on an M3 Max.
+_SIMD_QMM_ROWS = ((4, None, 1 << 21, 65536, 3, 24), (8, None, 1 << 21, 4096, 3, 24), (4, None, 1 << 24, None, 3, 4))
+# Rows within those ranges that stay native: measured slower than stock end to end.
+SIMD_QMM_STOCK_ROWS = (5, 16)
 
 
 def simd_qmm_row_range(N, K, group_size, bits):
     """The row counts (lowest, highest) where the kernel is measured faster than stock for `[N, K]`."""
-    return nax._measured_row_range(_SIMD_QMM_ROWS, _SIMD_QMM_MAX_ROWS, N, K, group_size, bits)
+    for entry_bits, entry_group_size, fewest, widest, low, high in _SIMD_QMM_ROWS:
+        if (bits == entry_bits and entry_group_size in (None, group_size) and N * K >= fewest
+                and (widest is None or N <= widest)):
+            return max(low, 2), min(high, _SIMD_QMM_MAX_ROWS)  # one row stays on stock qmv, at the bandwidth roofline
+    return 0, -1
 
 
 def probe_simd_qmm():
@@ -515,6 +521,130 @@ def qmv_rows(x, w, scales, biases, group_size, bits, inputs = None, staged = Fal
         output_shapes = [(M, N)], output_dtypes = [x.dtype])[0]
 
 
+
+_FP_QMV_ROWS = """
+template <typename T, int GS, int BITS, int TILE, bool CONTIGUOUS>
+METAL_FUNC void fp_qmv_rows(
+    const device T* x, const constant int* shape, const constant int64_t* xs,
+    const device uint* w, const constant int64_t* ws,
+    const device uchar* s, const constant int64_t* ss,
+    device T* y, int K, int N, int n, int lane, uint first, uint row_count) {
+  // Match the native dot's contraction while rounding the scaled partial before adding it.
+  #pragma clang fp contract(off)
+  constexpr int V = 64 / BITS, STEP = 32 * V;
+  const int64_t x_col = CONTIGUOUS ? 1 : xs[2], w_col = CONTIGUOUS ? 1 : ws[1];
+  const int64_t s_col = CONTIGUOUS ? 1 : ss[1];
+  const int64_t w_row = CONTIGUOUS ? K * BITS / 32 : ws[0], s_row = CONTIGUOUS ? K / GS : ss[0];
+  w += n * w_row + 2 * lane * w_col;
+  s += n * s_row + lane / (GS / V) * s_col;
+  const device T* rows[TILE];
+  UNROLL for (int r = 0; r < TILE; ++r) {
+    const uint row = min(first + r, row_count - 1);
+    rows[r] = x + (CONTIGUOUS ? row * K : row / shape[1] * xs[0] + row % shape[1] * xs[1])
+                  + lane * V * x_col;
+  }
+  float accum[TILE][4] = {};
+  float values[TILE][V];
+  Terms<float, V, BITS> terms;
+  for (int k = 0; k < K; k += STEP) {
+    UNROLL for (int r = 0; r < TILE; ++r) {
+      if constexpr (CONTIGUOUS) load_vector<T, float, V>(rows[r], values[r]);
+      else UNROLL for (int v = 0; v < V; ++v) values[r][v] = rows[r][v * x_col];
+      rows[r] += STEP * x_col;
+    }
+    UNROLL for (int o = 0; o < 4; ++o) {
+      const device uint* codes = w + o * w_row;
+      if constexpr (CONTIGUOUS) terms.load((const device uchar*)codes);
+      else {
+        UNROLL for (int j = 0; j < 2; ++j) {
+          const uint word = codes[j * w_col];
+          UNROLL for (int v = 0; v < V / 2; ++v)
+            terms.t[j * (V / 2) + v] = Dequantize<BITS>{}(word >> (v * BITS));
+        }
+      }
+      const float scale = dequantize_scale<float, GS>(s[o * s_row]);
+      UNROLL for (int r = 0; r < TILE; ++r) accum[r][o] += scale * terms.dot(values[r]);
+    }
+    w += STEP * BITS / 32 * w_col;
+    s += STEP / GS * s_col;
+  }
+  UNROLL for (int r = 0; r < TILE; ++r) {
+    UNROLL for (int o = 0; o < 4; ++o) {
+      const float sum = simd_sum(accum[r][o]);
+      if (lane == o && first + r < row_count) y[(first + r) * N + n + o] = T(sum);
+    }
+  }
+}
+"""
+
+_FP_QMV_ROWS_BODY = """
+  const int lane = thread_index_in_simdgroup;
+  int n = (threadgroup_position_in_grid.y * 2 + simdgroup_index_in_threadgroup) * 4;
+  const uint first = threadgroup_position_in_grid.z * TILE, rows = x_shape[0] * x_shape[1];
+  const int K = x_shape[2];
+  const device uint* w;
+  const device uchar* s;
+  const constant int64_t *ws, *ss;
+  device T* y;
+  int N;
+  SELECT
+  const bool contiguous = x_strides[2] == 1 && (x_shape[1] == 1 || x_strides[1] == K)
+      && (x_shape[0] == 1 || x_strides[0] == x_shape[1] * K)
+      && ws[1] == 1 && ws[0] == K * BITS / 32 && ss[1] == 1 && ss[0] == K / GS;
+  if (contiguous)
+    fp_qmv_rows<T, GS, BITS, TILE, true>(x, x_shape, x_strides, w, ws, s, ss, y, K, N, n, lane, first, rows);
+  else
+    fp_qmv_rows<T, GS, BITS, TILE, false>(x, x_shape, x_strides, w, ws, s, ss, y, K, N, n, lane, first, rows);
+"""
+
+
+@functools.cache
+def _fp_qmv_rows_kernel(header, count):
+    select = []
+    for i in range(count):
+        bind = f"w = w{i}; ws = w{i}_strides; s = s{i}; ss = s{i}_strides; y = y{i}; N = w{i}_shape[0];"
+        select.append(f"if (n < w{i}_shape[0]) {{ {bind} }} else {{ n -= w{i}_shape[0];" if i + 1 < count else bind)
+    select.extend("}" for _ in range(count - 1))
+    return mx.fast.metal_kernel(
+        name = f"unsloth_fp_qmv_rows_{count}",
+        input_names = ["x", *(f"{name}{i}" for i in range(count) for name in ("w", "s"))],
+        output_names = [f"y{i}" for i in range(count)],
+        header = header + _FP_QMV_ROWS,
+        source = _FP_QMV_ROWS_BODY.replace("SELECT", "\n  ".join(select)),
+        ensure_row_contiguous = False,
+    )
+
+
+@functools.lru_cache(maxsize = 256)
+def _fp_qmv_rows_launch(header, shape, dtype, widths, group_size, bits, tiled):
+    batch, length, _ = shape
+    rows = batch * length
+    tile = 4 if tiled and rows >= 7 else rows
+    kernel = _fp_qmv_rows_kernel(header, len(widths))
+    return functools.partial(
+        kernel, template = [("T", dtype), ("BITS", bits), ("GS", group_size), ("TILE", tile)],
+        grid = (64, sum(widths) // 8, -(-rows // tile)), threadgroup = (64, 1, 1),
+        output_shapes = [(batch, length, n) for n in widths], output_dtypes = [dtype] * len(widths),
+    )
+
+
+def fp_qmv_rows(x, weights, group_size, bits, header, *, tiled):
+    launch = _fp_qmv_rows_launch(header, x.shape, x.dtype, tuple(w.shape[0] for w, _ in weights), group_size, bits, tiled)
+    return launch(inputs = [x, *itertools.chain.from_iterable(weights)])
+
+
+
+@functools.cache
+def compile_fp_qmv_rows(header, group_size, bits, tiled):
+    # Stock shapes are passed as metadata, so these tiny matrices warm the same pipelines as the real projections.
+    k = 2048 // bits
+    weight = (mx.zeros((16, k * bits // 32), mx.uint32), mx.zeros((16, k // group_size), mx.uint8))
+    counts = range(1, 5) if tiled else (1,)
+    rows = range(2, 7 if tiled else 9)
+    mx.eval([fp_qmv_rows(mx.zeros((1, m, k), mx.bfloat16), (weight,) * count, group_size, bits, header, tiled = tiled)
+             for m, count in itertools.product(rows, counts)])
+
+
 def qmv_rows_most(kind):
     return QMV_ROWS_STAGED_MAX if kind == "staged" else QMV_ROWS_MAX
 
@@ -612,9 +742,8 @@ def qmv_rows_plan(costs, rows):
     return min(sorted(costs), key = lambda plan: sum(costs[(m, plan[1])] for m in qmv_rows_sizes(rows, plan[0])))
 
 
-# Row-invariant small-row affine `x @ W^T` for every Apple GPU and 2- to 8-bit codes, on simdgroup matrices
-# or, on M5 for 4- and 8-bit codes, the tensor units: a row's bits do not depend on the call's other rows, and are within
-# fp32 reordering of stock's products.
+# Row-invariant small-row x @ W^T for 2- to 8-bit codes, on simdgroup matrices or on M5 tensor units
+# for 4- and 8-bit codes; within fp32 reordering of stock products.
 LANE_QMM_MAX_ROWS = 32
 _LANE_BITS = (2, 3, 4, 5, 6, 8)
 _LANE_GROUP_SIZES = (32, 64, 128)
@@ -824,18 +953,20 @@ _LANE_TENSOR_ONE = """
 _LANE_TENSOR_HEAD = """
     constexpr int G = K / GS;
     using W = metal::conditional_t<BITS == 4, uint4b_format, uchar>;
-    const int M = x_shape[0];
+    const int M = x_shape[XT];
     const uint simd = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
     const uint c0 = 4 * (lane & 1) + 8 * ((lane >> 3) & 1);
     const uint r0 = ((lane >> 1) & 3) + 4 * ((lane >> 4) & 1);
-    // Dynamic row extents keep each tile's reads within M.
-    auto a0 = tensor((device T*)x, dextents<int, 2>{K, min(M, 16)}, array<int, 2>{1, K});
-    auto a1 = tensor((device T*)x + (RT > 1 ? 16 * K : 0), dextents<int, 2>{K, RT > 1 ? max(M - 16, 1) : 1},
-                     array<int, 2>{1, K});
+    // Dynamic row extents keep each tile's reads within M. XT: x is [K, M], a group's rows one run.
+    const int m0 = min(M, 16), m1 = RT > 1 ? max(M - 16, 1) : 1;
+    auto a0 = tensor((device T*)x, dextents<int, 2>{XT ? m0 : K, XT ? K : m0}, array<int, 2>{1, XT ? M : K});
+    auto a1 = tensor((device T*)x + (RT > 1 ? 16 * (XT ? 1 : K) : 0), dextents<int, 2>{XT ? m1 : K, XT ? K : m1},
+                     array<int, 2>{1, XT ? M : K});
+    const int xk = XT ? 0 : GS, xm = XT ? GS : 0;   // a group's step along each axis of x
     tensor<device W, dextents<int, 2>, tensor_inline> b(
         (device uchar*)w + ulong(n0) * K * BITS / 8, dextents<int, 2>{K, 32}, array<int, 2>{1, K});
-    constexpr auto desc = matmul2d_descriptor(16, 32, GS, false, true, false);
+    constexpr auto desc = matmul2d_descriptor(16, 32, GS, bool(XT), true, false);
     matmul2d<desc, execution_simdgroup> op;
     auto a_first = a0.slice(0, 0);
     auto b_first = b.template slice<GS, 32>(0, 0);
@@ -849,8 +980,8 @@ _LANE_TENSOR_HEAD = """
 """
 _LANE_TENSOR_FOLD = """
             for (int t = 0; t < RT; ++t) {
-                if (t == 0) { auto as = a0.slice(int(g * GS), 0); op.run(as, bs, p); }
-                else { auto as = a1.slice(int(g * GS), 0); op.run(as, bs, p); }
+                if (t == 0) { auto as = a0.slice(int(g) * xk, int(g) * xm); op.run(as, bs, p); }
+                else { auto as = a1.slice(int(g) * xk, int(g) * xm); op.run(as, bs, p); }
                 for (int h = 0; h < H; ++h) {
                     if (16 * t + int(r0) + 8 * h >= M) continue;
                     const float sum = xs[t][h][g];
@@ -942,8 +1073,8 @@ _LANE_BIAS_LOOP = """
         auto bs = b.template slice<GS, 32>(int(g * GS), 0);
         for (int j = 0; j < 8; ++j) sv[j] = float(sp[((j & 3) + 16 * (j >> 2)) * G + g]);
         for (int t = 0; t < RT; ++t) {
-            if (t == 0) { auto as = a0.slice(int(g * GS), 0); op.run(as, bs, p); }
-            else { auto as = a1.slice(int(g * GS), 0); op.run(as, bs, p); }
+            if (t == 0) { auto as = a0.slice(int(g) * xk, int(g) * xm); op.run(as, bs, p); }
+            else { auto as = a1.slice(int(g) * xk, int(g) * xm); op.run(as, bs, p); }
             for (int h = 0; h < H; ++h) {
                 if (16 * t + int(r0) + 8 * h >= M) continue;
                 for (int k = 0; k < 8; ++k) {
@@ -1089,7 +1220,7 @@ _LANE_PARTS = """
 """
 _LANE_TENSOR_BITS = (4, 8)
 _LANE_TENSOR_COLUMNS = 32
-_LANE_TENSOR_WIDE = 16384   # outputs from which 8-bit weights read K slices, and 4-bit bf16 ones outside `scales` fold the bias term
+_LANE_TENSOR_WIDE = 16384   # outputs from which 8-bit fp16 weights read K slices, and 4-bit bf16 ones outside `scales` fold the bias term
 _LANE_STAGED_GROUPS = 16
 _LANE_DEEP_GROUPS = 256
 _LANE_WIDE_COLUMNS = 8192   # from here four column tiles per threadgroup read paired codes faster than two
@@ -1135,15 +1266,21 @@ def _lane_tensor_reader(N, K, group_size, bits, dtype):
     """The tensor-unit reader of an `[N, K]` weight's calls, from its shape alone so that a row's bits do not depend on
     its call: the one measured fastest when each call waits on the one before, as in a forward. 4-bit weights read K
     slices with their scales staged eight groups at a time, where each column's scales are whole 16-byte runs.
-    Otherwise narrower weights read K slices at 4 bits and stage their scales and biases at 8; wider ones fold the bias
-    term as one matmul at 4 bits (bf16 only, where a sum's two halves cannot overflow) and read K slices at 8."""
+    8-bit weights and wide 4-bit ones fold the bias term as one matmul (bf16 only, where a sum's two halves cannot
+    overflow); the rest read K slices, or at 8 bits below the wide width stage their scales and biases."""
     if K // group_size % 4:   # the staged rounds load four groups at once
         return "slices"
     if bits == 4 and K // group_size % 8 == 0:
         return "scales"
+    if bits == 8 and dtype == mx.bfloat16:
+        return "bias"
     if N < _LANE_TENSOR_WIDE:
         return "slices" if bits == 4 else "staged"
     return "slices" if bits == 8 else "bias" if dtype == mx.bfloat16 else "staged"
+
+
+def _lane_tensor_x(x, bits):
+    return mx.contiguous(x.T) if bits == 8 else x   # K-major: the copy pays for itself at 8 bits, not at 4
 
 
 def _lane_paired(group_size, bits):
@@ -1174,7 +1311,7 @@ def _lane_tensor_launch(M, Ns, K, group_size, bits, dtype, output_dtype, groups,
                   "scales": _lane_tensor_simdgroups(K, group_size, bits)}[reader]
     # H: row halves a tile can fill; up to 8 rows the second half is padding, and skipping it per group is not free.
     constants = dict(K = K, GS = group_size, BITS = bits, RT = 1 if M <= 16 else 2, NSG = simdgroups, H = 1 if M <= 8 else 2, RG = groups,
-                     ILV = int(reader == "interleaved"), CG = _LANE_STAGED_GROUPS,
+                     ILV = int(reader == "interleaved"), CG = _LANE_STAGED_GROUPS, XT = int(bits == 8),
                      # Deep weights run faster with the partials in the spent scale stages; the rest slower.
                      **(dict(REUSE = int(K // group_size >= _LANE_DEEP_GROUPS)) if reader == "scales" else {}))
     header = (nax._QMM_HEADER + _LANE_TYPE.format("T", _LANE_METAL_TYPES[dtype])
@@ -1207,8 +1344,7 @@ def _lane_column_tiles(N, group_size, bits):
 
 
 def _lane_simd_launch(M, Ns, K, group_size, bits, dtype, output_dtype, groups, reader):
-    """The simdgroup-matrix kernel of `x @ W^T` for weights of `Ns` outputs each, one launch, every output's bits those
-    of its weight's own launch."""
+    """Simdgroup x @ W^T for several weights in one launch; each output's bits match its own."""
     # Row and column tiles only regroup independent outputs; the K split, which orders the sums, follows the weight.
     rows = 8 if M <= 8 else 16
     paired = _lane_paired(group_size, bits)
@@ -1247,7 +1383,8 @@ def _lane_sums_launch(M, K, group_size, dtype, split = False):
                                       _LANE_CONSTANT.format(key, value, "constant int") for key, value in constants.items()),
                                   source = _LANE_PREAMBLE + _LANE_SUMS_SOURCE + _LANE_SUMS_SPLIT * split)
     return functools.partial(kernel, grid = (-(-(K // group_size) // 32) * 32, M, 1), threadgroup = (32, 1, 1),
-                             output_shapes = [(M, K // group_size)] * (3 if split else 1),
+                             # MLX binds an input under 8 elements as `constant`, which the bias reader's `device` cast rejects.
+                             output_shapes = [(max(M, -(-8 // (K // group_size))), K // group_size)] * (3 if split else 1),
                              output_dtypes = [mx.float32, *(dtype,) * (2 * split)])
 
 
@@ -1268,14 +1405,13 @@ def lane_qmm_geometry(M, N, K, group_size):
 
 
 def lane_qmm(x, w, scales, biases, group_size, bits, *, output_dtype = None, groups = None, reader = None):
-    """`x @ W^T` of a 2-D x of 1 to `LANE_QMM_MAX_ROWS` rows, each row's bits independent of the others; `groups`
-    reads only K's first groups, and `reader` picks another tensor-unit reader ("slices" also keeps the simdgroup-matrix
-    kernel's one-group loop, whose bits are the same)."""
+    """x @ W^T for 1 to LANE_QMM_MAX_ROWS rows, each row's bits independent of the others."""
     (M, K), N = x.shape, w.shape[0]
     inputs = [x, w, scales, biases]
     if _lane_tensor_units(N, bits):
         reader = reader or _lane_tensor_reader(N, K, group_size, bits, x.dtype)
         inputs += _lane_sums_launch(M, K, group_size, x.dtype, reader == "bias")(inputs = [x])
+        inputs[0] = _lane_tensor_x(x, bits)
     return _lane_launch(M, N, K, group_size, bits, x.dtype, output_dtype = output_dtype, groups = groups,
                         reader = reader)(inputs = inputs)[0]
 
@@ -1304,7 +1440,7 @@ def lane_qmms(x, weights, group_size, bits):
         return _lane_shared_launch(M, Ns, K, group_size, bits, x.dtype)(inputs = [x, *(a for weight in weights for a in weight)])
     sums = _lane_sums_launch(M, K, group_size, x.dtype, reader == "bias")(inputs = [x])
     return _lane_tensor_launch(M, Ns, K, group_size, bits, x.dtype, x.dtype, K // group_size, reader)(
-        inputs = [x, *(a for weight in weights for a in weight), *sums])
+        inputs = [_lane_tensor_x(x, bits), *(a for weight in weights for a in weight), *sums])
 
 
 def lane_shortlist_reader(M, bits):
@@ -1371,6 +1507,7 @@ _SHORTLIST_HISTOGRAM = """
     threadgroup atomic_uint bins[256];
     atomic_store_explicit(bins + tid, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint N = values_shape[1];
     for (uint j = tid; j < CHUNK; j += 256) {
         uint col = chunk * CHUNK + j;
         bool valid = col < N;
@@ -1397,13 +1534,13 @@ _SHORTLIST_LOW_COUNT = """
 _SHORTLIST_HISTOGRAM_STORE = """
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    hist[(row * SHARDS + chunk) * 256 + tid] = atomic_load_explicit(bins + tid, memory_order_relaxed);
+    hist[(row * ((N + CHUNK - 1) / CHUNK) + chunk) * 256 + tid] =atomic_load_explicit(bins + tid, memory_order_relaxed);
 """
 
 _SHORTLIST_THRESHOLD = """
     uint row = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
     threadgroup uint bins[256];
-    uint count = 0;
+    uint count = 0, SHARDS = hist_shape[1];
     for (uint c = 0; c < SHARDS; ++c) count += hist[(row * SHARDS + c) * 256 + tid];
     bins[tid] = count;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1420,6 +1557,7 @@ _SHORTLIST_COLLECT = """
     uint chunk = threadgroup_position_in_grid.x, row = threadgroup_position_in_grid.y;
     uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
     uint hi = high[row * 2], lo = low[row * 2], cut = (hi << 8) | lo, ties = low[row * 2 + 1];
+    uint N = values_shape[1], SHARDS = high_hist_shape[1];
     threadgroup uint scratch[8];
     uint before = 0, equal_before = 0;
     for (uint c = 0; c < chunk; ++c) {
@@ -1483,7 +1621,8 @@ def radix_shortlist(values):
     at the cut keep the lowest columns, and NaN ranks below every number."""
     M, N = values.shape
     shards = -(-N // _SHORTLIST_CHUNK)
-    template = [("T", values.dtype), ("N", N), ("CHUNK", _SHORTLIST_CHUNK), ("SHARDS", shards), ("K_SELECT", _SHORTLIST_K)]
+    # Sizes come from the arrays' shapes, so one compiled kernel serves every N.
+    template = [("T", values.dtype), ("CHUNK", _SHORTLIST_CHUNK), ("K_SELECT", _SHORTLIST_K)]
     launch = dict(template = template, threadgroup = (256, 1, 1), output_dtypes = [mx.uint32])
     per_chunk, per_row = (256 * shards, M, 1), (256 * M, 1, 1)
     high_hist = _shortlist_histogram(False)(inputs = [values], grid = per_chunk, output_shapes = [(M, shards, 256)], **launch)[0]
@@ -1495,10 +1634,7 @@ def radix_shortlist(values):
 
 
 def probe_lane_qmm():
-    """Subprocess probe: every width and group size, bf16 and fp16, one, two and four column tiles (or the tensor-unit
-    readers each shape takes, and the interleaved one; on simdgroup matrices also the "slices" one-group loop), both row
-    tiles and ragged ones; within 2% of stock's largest output, and every row of a block, wherever
-    it starts, bit for bit its one-row call."""
+    """Subprocess probe: every width, group size and dtype within 2% of stock and row-invariant."""
     wide = (_LANE_TENSOR_WIDE,) if nax.nax_available() else ()
     for bits, group_size, dtype, N in itertools.product(_LANE_BITS, _LANE_GROUP_SIZES, (mx.bfloat16, mx.float16),
                                                         (72, 128, _LANE_WIDE_COLUMNS, *wide)):
@@ -1517,362 +1653,108 @@ def probe_lane_qmm():
             assert mx.array_equal(mx.view(part, mx.uint16), mx.view(got[start:start + M], mx.uint16)).item(), (bits, start, M)
 
 
-# MIT License
-#
-# Copyright © 2023 Apple Inc.
-#
-# Permission is hereby granted, free of charge, to any person obtaining a copy
-# of this software and associated documentation files (the "Software"), to deal
-# in the Software without restriction, including without limitation the rights
-# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-# copies of the Software, and to permit persons to whom the Software is
-# furnished to do so, subject to the following conditions:
-#
-# The above copyright notice and this permission notice shall be included in all
-# copies or substantial portions of the Software.
-#
-# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-# SOFTWARE.
-
-# Exact full-K staged prefill, adapted from MLX bff10220c.
-_STAGED_QMM_HEADER = r"""
-template <typename U, int N, int bits, typename BytePtr, typename OutPtr>
-inline void dequantize_staged(BytePtr w, U scale, U bias, OutPtr out) {
-  static_assert(bits == 4 || bits == 8, "4/8-bit affine weights");
-  const float s = float(scale), b = float(bias);
-  if (bits == 4) {
-    for (int i = 0; i < N / 2; i++) {
-      out[2*i] = static_cast<U>(s * (w[i] & 0x0f) + b);
-      out[2*i+1] = static_cast<U>((s / 16.0f) * (w[i] & 0xf0) + b);
-    }
-  } else {
-    for (int i = 0; i < N; i++) out[i] = static_cast<U>(s * w[i] + b);
-  }
-}
-template <
-    typename T,
-    short BROWS,
-    short BCOLS,
-    short dst_ld,
-    short tgp_size,
-    short group_size,
-    short bits>
-struct QuantizedBlockLoaderStaged {
-  MLX_MTL_CONST short pack_factor = get_pack_factor<bits, 8>();
-  MLX_MTL_CONST short bytes_per_pack = get_bytes_per_pack<bits>();
-  MLX_MTL_CONST short BCOLS_PACKED = BCOLS / pack_factor;
-  MLX_MTL_CONST short n_reads = (BCOLS_PACKED * BROWS) / tgp_size;
-  MLX_MTL_CONST short n_words = n_reads * bytes_per_pack / 4;
-
-  static_assert(
-      BCOLS_PACKED * BROWS >= tgp_size &&
-          n_words * 4 == n_reads * bytes_per_pack,
-      "Every thread loads whole words");
-  static_assert(
-      n_reads * pack_factor <= group_size && n_reads * pack_factor <= BCOLS,
-      "A thread's values must lie in one row and quantization group");
-
-  const short thread_idx;
-  const short bi;
-  const short bj;
-  const device uint8_t* src;
-  const device T* scales;
-  const device T* biases;
-  uint32_t raw[n_words];
-  T scale;
-  T bias;
-
-  QuantizedBlockLoaderStaged(
-      const device uint8_t* src_,
-      const device T* scales_,
-      const device T* biases_,
-      const int src_ld,
-      ushort simd_group_id,
-      ushort simd_lane_id) thread
-      : thread_idx(simd_group_id * 32 + simd_lane_id),
-        bi(n_reads* thread_idx / BCOLS_PACKED),
-        bj((n_reads * thread_idx) % BCOLS_PACKED),
-        src(src_ + bi * src_ld * bytes_per_pack / pack_factor +
-            bj * bytes_per_pack),
-        scales(scales_ + bi * src_ld / group_size),
-        biases(biases_ + bi * src_ld / group_size) {}
-
-  void fetch(const int k) thread {
-    auto p = (const device uint32_t*)(src + k * bytes_per_pack / pack_factor);
-    STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < n_words; i++) {
-      raw[i] = p[i];
-    }
-    const int g = (k + bj * pack_factor) / group_size;
-    scale = scales[g];
-    bias = biases[g];
-  }
-
-  void store(threadgroup T* dst) const thread {
-    constexpr short n_vals = n_reads * pack_factor;
-    static_assert(n_vals % 8 == 0, "8-value stores");
-    T v[n_vals];
-    uint8_t b[n_words * 4];
-    STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < n_words * 4; i++) {
-      b[i] = uint8_t(raw[i / 4] >> (8 * (i % 4)));
-    }
-    STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < n_reads; i++) {
-      dequantize_staged<T, pack_factor, bits>(
-          b + i * bytes_per_pack, scale, bias, v + i * pack_factor);
-    }
-    dst += bi * dst_ld + bj * pack_factor;
-    STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < n_vals; i += 8) {
-      *(threadgroup vec<T, 8>*)(dst + i) = *(thread vec<T, 8>*)(v + i);
-    }
-  }
-};
-
-template <
-    typename T,
-    int group_size,
-    int bits,
-    typename U = T,
-    int BM = 64,
-    int BK = 64,
-    int BN = 64,
-    int SM = 16>
-METAL_FUNC void qmm_t_nax_staged_impl(
-    const device uint32_t* w,
-    const device T* scales,
-    const device T* biases,
-    const device T* x,
-    device U* y,
-    threadgroup T* Ws,
-    const constant int& K,
-    const constant int& N,
-    const constant int& M,
-    const int k_end,
-    uint3 tid [[threadgroup_position_in_grid]],
-    uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]]) {
-  static_assert(BK == 64 && BN == 64, "64-column tiles");
-  static_assert(SM > 0 && SM % 16 == 0 && BM % SM == 0, "Whole row fragments");
-  static_assert(
-      sizeof(T) == 2, "Two tiles fit threadgroup memory for 16-bit T");
-
-  constexpr int pack_factor = get_pack_factor<bits, 8>();
-  constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
-  constexpr int BK_padded = (BK + 16 / sizeof(T));
-  constexpr int tile_size = BN * BK_padded;
-
-  using loader_w_t = QuantizedBlockLoaderStaged<
-      T,
-      BN,
-      BK,
-      BK_padded,
-      (BM / SM) * SIMD_SIZE,
-      group_size,
-      bits>;
-  using frag_t = typename BaseNAXFrag::template dtype_frag_t<T>;
-
-  const int K_w = K * bytes_per_pack / pack_factor;
-  const int K_g = K / group_size;
-  const int y_row = tid.y * BM;
-  const int y_col = tid.x * BN;
-
-  loader_w_t loader_w(
-      (const device uint8_t*)w + y_col * K_w,
-      scales + y_col * K_g,
-      biases + y_col * K_g,
-      K,
-      simd_gid,
-      simd_lid);
-
-  const int tile_rows = min(BM, M - y_row);
-  constexpr int TM = SM / 16;
-  const int sm = SM * int(simd_gid);
-  const int rows = min(SM, tile_rows - sm);
-  const short2 sc = BaseNAXFrag::get_coord();
-  const device T* x0[TM];
-  const device T* x1[TM];
-  STEEL_PRAGMA_UNROLL
-  for (short m = 0; m < TM; m++) {
-    const int r0 = min(sm + m * 16 + int(sc.y), tile_rows - 1);
-    const int r1 = min(sm + m * 16 + int(sc.y) + 8, tile_rows - 1);
-    x0[m] = x + (y_row + r0) * static_cast<int64_t>(K) + sc.x;
-    x1[m] = x + (y_row + r1) * static_cast<int64_t>(K) + sc.x;
-  }
-
-  NAXTile<float, TM, BN / 16> Dtile;
-  Dtile.clear();
-  vec<T, 4> a_cur[BK / 16][TM][2];
-  vec<T, 4> a_next[BK / 16][TM][2];
-
-  loader_w.fetch(0);
-  loader_w.store(Ws);
-  if (rows > 0) {
-    STEEL_PRAGMA_UNROLL
-    for (short s = 0; s < BK / 16; s++) {
-      STEEL_PRAGMA_UNROLL
-      for (short m = 0; m < TM; m++) {
-        a_cur[s][m][0] = *(const device vec<T, 4>*)(x0[m] + s * 16);
-        a_cur[s][m][1] = *(const device vec<T, 4>*)(x1[m] + s * 16);
-      }
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  for (int k = 0, it = 0; k < k_end; k += BK, it++) {
-    const bool more = k + BK < k_end;
-    if (more) {
-      loader_w.fetch(k + BK);
-    }
-    if (rows > 0) {
-      const int kn = more ? k + BK : k;
-      STEEL_PRAGMA_UNROLL
-      for (short s = 0; s < BK / 16; s++) {
-        STEEL_PRAGMA_UNROLL
-        for (short m = 0; m < TM; m++) {
-          a_next[s][m][0] = *(const device vec<T, 4>*)(x0[m] + kn + s * 16);
-          a_next[s][m][1] = *(const device vec<T, 4>*)(x1[m] + kn + s * 16);
-        }
-      }
-      const threadgroup T* ws =
-          Ws + (it & 1) * tile_size + sc.y * BK_padded + sc.x;
-      STEEL_PRAGMA_UNROLL
-      for (short s = 0; s < BK / 16; s++) {
-        STEEL_PRAGMA_UNROLL
-        for (short j = 0; j < BN / 16; j += 2) {
-          const threadgroup T* p0 = ws + (j * 16) * BK_padded + s * 16;
-          const threadgroup T* p1 = p0 + 16 * BK_padded;
-          frag_t b0;
-          frag_t b1;
-          STEEL_PRAGMA_UNROLL
-          for (short h = 0; h < 2; h++) {
-            const vec<T, 4> u0 =
-                *(const threadgroup vec<T, 4>*)(p0 + h * 8 * BK_padded);
-            const vec<T, 4> u1 =
-                *(const threadgroup vec<T, 4>*)(p1 + h * 8 * BK_padded);
-            STEEL_PRAGMA_UNROLL
-            for (short c = 0; c < 4; c++) {
-              b0[h * 4 + c] = u0[c];
-              b1[h * 4 + c] = u1[c];
-            }
-          }
-          STEEL_PRAGMA_UNROLL
-          for (short m = 0; m < TM; m++) {
-            frag_t a;
-            STEEL_PRAGMA_UNROLL
-            for (short c = 0; c < 4; c++) {
-              a[c] = a_cur[s][m][0][c];
-              a[4 + c] = a_cur[s][m][1][c];
-            }
-            BaseNAXFrag::mma(
-                Dtile.frag_at(m, j),
-                Dtile.frag_at(m, j + 1),
-                a,
-                metal::bool_constant<false>{},
-                b0,
-                b1,
-                metal::bool_constant<true>{});
-          }
-        }
-      }
-      STEEL_PRAGMA_UNROLL
-      for (short s = 0; s < BK / 16; s++) {
-        STEEL_PRAGMA_UNROLL
-        for (short m = 0; m < TM; m++) {
-          a_cur[s][m][0] = a_next[s][m][0];
-          a_cur[s][m][1] = a_next[s][m][1];
-        }
-      }
-    }
-    if (more) {
-      loader_w.store(Ws + ((it + 1) & 1) * tile_size);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
-  if (rows <= 0) {
-    return;
-  }
-  y += (y_row + sm) * static_cast<int64_t>(N) + y_col;
-  if (rows == SM) {
-    Dtile.store(y, N);
-  } else {
-    Dtile.store_safe(y, N, short2(BN, rows));
-  }
-}
-
+# Dense training route: the kernel writes stock qmm's fp32-rounded `s * q + b` tile; the vjp re-dequantizes for dx.
+_TRAIN_QMM_BITS = (4, 8)
+_TRAIN_QMM_GROUP_SIZES = (32, 64, 128)
+_DENSE_TRAIN_QMM_MIN_ROWS = 1536   # M3 Max, 4 and 8 bit: 5-8% faster fwd+bwd from 1536 rows, mixed at 1024
+_DENSE_TRAIN_QMM_MIN_OUTPUTS = 1024   # a 32-wide output (Gated DeltaNet's a/b) runs 10-30% slower dense
+_DENSE_TRAIN_QMM_MAX_WEIGHTS = 1 << 27   # the transient is the bf16 layer; this keeps vocabulary heads native
+_TRAIN_DEQUANTIZE_SOURCE = """
+    constexpr uint CODES = 32 / BITS, WORDS = K / CODES;
+    const uint word = thread_position_in_grid.x;
+    if (word >= WORDS) return;
+    const ulong n = thread_position_in_grid.y;
+    const uint packed = w[n * WORDS + word];
+    const ulong group = n * (K / GS) + word * CODES / GS;
+    const float s = float(scales[group]), b = float(biases[group]);
+    for (uint i = 0; i < CODES; ++i)
+        out[n * K + word * CODES + i] = static_cast<T>(s * float((packed >> (BITS * i)) & ((1u << BITS) - 1u)) + b);
 """
-_STAGED_QMM_SOURCE = """
-threadgroup T Ws[2 * 64 * (64 + 16 / sizeof(T))];
-qmm_t_nax_staged_impl<T, GS, BITS, T, 64, 64, 64, 16>(
-    w, scales, biases, x, y, Ws, K, N, M, K, threadgroup_position_in_grid,
-    simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
-"""
-_STAGED_QMM_HEADERS = ("steel/utils.h", "steel/gemm/nax.h", "quantized_utils.h", "quantized_nax.h")
-STAGED_QMM_PROBE_KEY = "staged_qmm:" + hashlib.sha256((repr(_STAGED_QMM_HEADERS) + _STAGED_QMM_HEADER + _STAGED_QMM_SOURCE).encode()).hexdigest()[:12]
+DENSE_TRAIN_QMM_PROBE_KEY = "dense_train_qmm:" + hashlib.sha256(_TRAIN_DEQUANTIZE_SOURCE.encode()).hexdigest()[:12]
 
 
 @functools.cache
-def _staged_qmm_kernel():
+def _train_dequantize_kernel():
     try:
-        headers = [nax._mlx_kernel_header(p) for p in _STAGED_QMM_HEADERS]
-        if not all(headers):
-            return None
-        return mx.fast.metal_kernel(name = "unsloth_staged_qmm", input_names = ["w", "scales", "biases", "x", "K", "N", "M"],
-                                    output_names = ["y"], header = "".join(headers) + _STAGED_QMM_HEADER, source = _STAGED_QMM_SOURCE)
-    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return mx.fast.metal_kernel(name = "unsloth_train_dequantize", input_names = ["w", "scales", "biases"],
+                                    output_names = ["out"], source = _TRAIN_DEQUANTIZE_SOURCE)
+    except (AttributeError, RuntimeError, TypeError, ValueError):
         return None
 
 
-def staged_qmm_supported(M, N, K, group_size, bits, mode):
-    return (mode == "affine" and bits in (4, 8) and group_size in (32, 64, 128)
-            and 1024 <= M <= 4096 and 2048 <= N <= 32768 and 2048 <= K <= 32768
-            and N * K <= 1 << 28 and N % 64 == K % 64 == K % group_size == 0)
-
-
-def staged_qmm_available():
-    return (mx.__version__ in ("0.32.3", "0.32.4") and mx.default_device() == mx.gpu and nax.nax_available()
-            and os.environ.get("UNSLOTH_MLX_STAGED_PREFILL", "1") != "0" and _staged_qmm_kernel() is not None
-            and nax.kernel_probe_passed(STAGED_QMM_PROBE_KEY, __name__, "probe_staged_qmm", nax.nax_available))
-
-
-def staged_qmm(x, w, scales, biases, group_size, bits):
-    (M, K), N = x.shape, w.shape[0]
-    return _staged_qmm_kernel()(inputs = [w, scales, biases, x, mx.array(K, mx.int32), mx.array(N, mx.int32), mx.array(M, mx.int32)],
-                     template = [("T", x.dtype), ("GS", group_size), ("BITS", bits)],
-                     grid = (128 * (N // 64), -(-M // 64), 1), threadgroup = (128, 1, 1),
-                     output_shapes = [(M, N)], output_dtypes = [x.dtype])[0]
+def train_dequantize(w, scales, biases, group_size, bits):
+    """The `[N, K]` affine weight in the scales' dtype, as stock's quantized matmul loads it."""
+    N, words = w.shape
+    K = words * 32 // bits
+    return _train_dequantize_kernel()(
+        inputs = [w, scales, biases], template = [("T", scales.dtype), ("K", K), ("GS", group_size), ("BITS", bits)],
+        grid = (words, N, 1), threadgroup = (min(256, words), 1, 1),
+        output_shapes = [(N, K)], output_dtypes = [scales.dtype])[0]
 
 
 @functools.cache
-def differentiable_staged_qmm(group_size, bits):
+def _dense_train_qmm(group_size, bits):
+    """`x @ W^T` for a 2-D x and a frozen packed weight, whose quantization parameters get zero gradients."""
     @mx.custom_function
     def routed(x, w, scales, biases):
-        return staged_qmm(x, w, scales, biases, group_size, bits)
+        return x @ train_dequantize(w, scales, biases, group_size, bits).T
 
     @routed.vjp
-    def vjp(primals, cotangent, output):
+    def routed_vjp(primals, cotangent, output):
         x, w, scales, biases = primals
         with mx.stream(mx.gpu):
-            _, (dx, ds, db) = mx.vjp(lambda x, s, b: mx.quantized_matmul(
-                x, w, s, b, transpose = True, group_size = group_size, bits = bits), (x, scales, biases), (cotangent,))
-        return dx, mx.zeros_like(w), ds, db
+            dx = cotangent @ train_dequantize(w, scales, biases, group_size, bits)
+        return dx, mx.zeros_like(w), mx.zeros_like(scales), mx.zeros_like(biases)
 
     return routed
 
 
-def probe_staged_qmm():
-    for dtype, bits, group in itertools.product((mx.bfloat16, mx.float16), (4, 8), (32, 64, 128)):
-        w, s, b = mx.quantize(mx.random.normal((2048, 2048), key = mx.random.key(group)).astype(dtype) * 0.02,
-                             group_size = group, bits = bits)
-        for M in (1024, 1057):
-            x = mx.random.normal((M, 2048), key = mx.random.key(M)).astype(dtype)
-            got = staged_qmm(x, w, s, b, group, bits)
-            native = mx.quantized_matmul(x, w, s, b, transpose = True, group_size = group, bits = bits)
-            assert mx.array_equal(got.view(mx.uint16), native.view(mx.uint16)).item(), (dtype, bits, group, M)
+def probe_dense_train_qmm():
+    """Subprocess probe: the dequantized weight is bitwise the tile stock's qmm multiplies, read via an identity x."""
+    for dtype, bits, group_size in itertools.product((mx.bfloat16, mx.float16), _TRAIN_QMM_BITS,
+                                                     _TRAIN_QMM_GROUP_SIZES):
+        w = mx.random.normal((384, 512), key = mx.random.key(group_size)) * 0.05
+        w, scales, biases = mx.quantize(w.astype(dtype), group_size = group_size, bits = bits)
+        tile = mx.quantized_matmul(mx.eye(512, dtype = dtype), w, scales, biases, transpose = True,
+                                   group_size = group_size, bits = bits).T
+        got = train_dequantize(w, scales, biases, group_size, bits)
+        assert mx.array_equal(got.view(mx.uint16), tile.view(mx.uint16)).item(), (dtype, bits, group_size)
+
+
+def dense_train_qmm_available():
+    """UNSLOTH_MLX_DENSE_TRAIN_QMM=0 disables the route."""
+    return bool(os.environ.get("UNSLOTH_MLX_DENSE_TRAIN_QMM", "1") != "0" and nax.gap_open("dense_train_qmm")
+                and simd_qmm_available() and _train_dequantize_kernel() is not None
+                and nax.kernel_probe_passed(DENSE_TRAIN_QMM_PROBE_KEY, __name__, "probe_dense_train_qmm",
+                                            simd_qmm_available))
+
+
+def _train_qmm_rows(module, x):
+    """The rows of `x` for a frozen affine projection, else None. Not `module.training`: an eval-mode reference
+    model scores on the kernel its training policy does."""
+    w, scales, biases = module.get("weight"), module.get("scales"), module.get("biases")
+    if (getattr(module, "mode", "affine") != "affine" or not isinstance(x, mx.array)
+            or not x.ndim or not all(isinstance(a, mx.array) for a in (w, scales, biases))
+            or w.ndim != 2 or w.dtype != mx.uint32 or x.dtype not in (mx.bfloat16, mx.float16)
+            or not x.dtype == scales.dtype == biases.dtype or mx.default_device() != mx.gpu
+            # a trainable packed weight must reach stock's vjp, which refuses it
+            or not {"weight", "scales", "biases"} <= getattr(module, "_no_grad", set())):
+        return None
+    N, K, bits, group_size = w.shape[0], x.shape[-1], module.bits, module.group_size
+    if (bits not in _TRAIN_QMM_BITS or group_size not in _TRAIN_QMM_GROUP_SIZES or w.shape[1] * 32 != K * bits
+            or K % group_size or scales.shape != (N, K // group_size) or biases.shape != scales.shape):
+        return None
+    return x.size // K
+
+
+def call_dense_train_qmm(module, x):
+    """`module(x)` without its bias on the dense training route, or None where the native call serves."""
+    rows = _train_qmm_rows(module, x)
+    if rows is None:
+        return None
+    N, K = module["weight"].shape[0], x.shape[-1]
+    if rows < _DENSE_TRAIN_QMM_MIN_ROWS or N < _DENSE_TRAIN_QMM_MIN_OUTPUTS or N * K > _DENSE_TRAIN_QMM_MAX_WEIGHTS:
+        return None
+    y = _dense_train_qmm(module.group_size, module.bits)(
+        x.reshape(-1, K), module["weight"], module["scales"], module["biases"])
+    return y.reshape(*x.shape[:-1], y.shape[-1])

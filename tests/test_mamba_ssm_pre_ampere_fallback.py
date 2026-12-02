@@ -19,6 +19,7 @@ is_fast_path_available True but Triton fails); ROCm, XPU, MPS, CPU and Ampere+ u
 transformers import needed."""
 
 import ast
+import functools
 import os
 import sys
 import types
@@ -41,7 +42,7 @@ _NAMES = (
 
 
 def _load():
-    ns = {"torch": torch, "os": os}
+    ns = {"torch": torch, "os": os, "functools": functools}
     for node in ast.parse(_SRC).body:
         names = [node.name] if isinstance(node, ast.FunctionDef) else [
             t.id for t in getattr(node, "targets", []) if isinstance(t, ast.Name)]
@@ -85,6 +86,7 @@ def env(monkeypatch):
     """Pre-Ampere NVIDIA CUDA with mamba_ssm installed and a model imported."""
     monkeypatch.setattr(torch, "cuda", _FakeCuda(), raising = False)
     monkeypatch.setattr(torch.version, "hip", None, raising = False)
+    monkeypatch.setattr(torch, "__version__", str(torch.__version__).split("+")[0] + ("+rocm7.13.0" if None else "+cu130"))
     monkeypatch.delenv("UNSLOTH_MAMBA_PRE_AMPERE_FAST", raising = False)
     # Triton 3.3, where the sm_75 compile fails, unless a test says otherwise.
     _set_triton(monkeypatch, "3.3.1")
@@ -117,8 +119,7 @@ def env(monkeypatch):
     sys.modules["transformers.integrations"] = integrations
     sys.modules["transformers.integrations.hub_kernels"] = hk
 
-    # The config step imports these by name; empty stubs stop tests from permanently rewriting the real
-    # ZambaConfig.__init__, a module with no config class is skipped, and teardown restores them.
+    # Empty stubs stop tests rewriting the real ZambaConfig.__init__; teardown restores them.
     for cfg_mod_name in CONFIG_MODS:
         saved[cfg_mod_name] = sys.modules.get(cfg_mod_name)
         sys.modules[cfg_mod_name] = types.ModuleType(cfg_mod_name)
@@ -135,8 +136,7 @@ def env(monkeypatch):
             sys.modules[parent] = m
             saved.setdefault(parent, None)
     sys.modules["transformers"].utils = sys.modules["transformers.utils"]
-    # import a.b.c as x resolves through getattr, so this attribute outlives a sys.modules-only teardown and must be
-    # restored too, or later imports get the stub (test_vendor_fla.py, fla_vendor.py).
+    # import a.b.c as x uses getattr: restore the attribute or test_vendor_fla.py gets a stub.
     utils_mod = sys.modules["transformers.utils"]
     had_attr = hasattr(utils_mod, "import_utils")
     saved_attr = getattr(utils_mod, "import_utils", None)
@@ -234,9 +234,8 @@ def test_the_mixer_wrapper_is_applied_once(env):
 
 
 def _lazy_flag_mixer_module(mod_name, cls_name, weight_attr, hk):
-    """transformers >= 5.3 shape: kernel resolution moved into the mixer __init__, so the module has no
-    is_fast_path_available until a mixer is built; availability is read from _HUB_KERNEL_MAPPING like
-    lazy_load_kernel, so unregistering Hub kernels disables it."""
+    """transformers 5.3+ resolves kernels in the mixer __init__, so is_fast_path_available is absent
+    until a mixer exists; availability reads _HUB_KERNEL_MAPPING like lazy_load_kernel."""
     mod = types.ModuleType(mod_name)
 
     def _kernels_available():
@@ -347,8 +346,7 @@ def test_the_config_flag_is_cleared_for_jamba_5_5(env):
 
 
 def _fake_config_module(mod_name, cls_name):
-    """Stand-in for jamba/zamba config: use_mamba_kernels defaults to True and is written into every config.json, so
-    both the default and an explicit True must end up cleared."""
+    """use_mamba_kernels defaults to True and is in every config.json; both must be cleared."""
     mod = types.ModuleType(mod_name)
 
     class Config:
@@ -428,8 +426,7 @@ def test_the_mixer_scan_does_not_walk_sys_modules(env):
 
 
 def test_alias_modules_are_not_probed_through_getattr():
-    """transformers 5 registers image_processing_<m>_fast alias modules whose catch-all __getattr__ imports the real
-    processor; getattr can raise ImportError out of import unsloth, so the scan must read __dict__ instead."""
+    """Use __dict__, not getattr: transformers 5 alias modules' __getattr__ raises ImportError."""
     assert '_mod.__dict__.get("is_fast_path_available", False)' in _SRC
     assert 'getattr(_mod, "is_fast_path_available", False)' not in _SRC
 
@@ -452,6 +449,7 @@ def test_hopper_keeps_fast_path(env, monkeypatch):
 def test_rocm_is_untouched(env, monkeypatch):
     model_mod, iu, _hk = env
     monkeypatch.setattr(torch.version, "hip", "6.2.0", raising = False)
+    monkeypatch.setattr(torch, "__version__", str(torch.__version__).split("+")[0] + ("+rocm7.13.0" if "6.2.0" else "+cu130"))
     assert patch() is None
     assert model_mod.is_fast_path_available is True
     assert iu.is_mamba_ssm_available() is True
@@ -472,8 +470,7 @@ def test_no_mamba_ssm_is_untouched(env):
     assert iu.is_mamba_ssm_available() is True
 
 
-# lazy_load_kernel resolves mamba-ssm from kernels-community when the `kernels` package is installed; it needs no local
-# wheel and never calls is_mamba_ssm_available, so the predicates above cannot reach it.
+# lazy_load_kernel never calls is_mamba_ssm_available, so the predicates cannot reach it.
 
 def test_pre_ampere_unregisters_the_hub_kernels(env):
     _model_mod, _iu, hk = env
@@ -783,8 +780,7 @@ def test_two_ampere_gpus_keep_the_fast_path(env, monkeypatch):
 
 # Keep last: it checks what the `env` fixture left behind after teardown.
 def test_the_fixture_leaves_no_stub_bound_on_transformers_utils():
-    """The stub must not outlive the fixture: import a.b.c as x resolves via getattr, so a leaked transformers.utils
-    attribute reaches later import_utils imports (tests/test_vendor_fla.py, fla_vendor.py)."""
+    """Stub must not leak: import a.b.c as x resolves via getattr, so later imports see it."""
     utils_mod = sys.modules.get("transformers.utils")
     if utils_mod is None or getattr(utils_mod, "__file__", None) is None:
         pytest.skip("real transformers.utils was never imported in this session")
@@ -834,6 +830,7 @@ def test_missing_kernels_take_the_slow_path_on_any_gpu(
 def test_missing_kernels_take_the_slow_path_without_cuda_or_on_rocm(env, monkeypatch, hip):
     monkeypatch.setattr(torch, "cuda", _FakeCuda(available = hip is not None), raising = False)
     monkeypatch.setattr(torch.version, "hip", hip, raising = False)
+    monkeypatch.setattr(torch, "__version__", str(torch.__version__).split("+")[0] + ("+rocm7.13.0" if hip else "+cu130"))
     _set_specs(monkeypatch, ())
     _mod, Config = _fake_config_module(CONFIG_MODS[0], "JambaConfig")
     missing_patch()
@@ -904,3 +901,49 @@ def test_missing_kernels_wrapper_is_applied_once(env, monkeypatch):
 
 def test_missing_kernels_fallback_is_registered():
     assert "TEMPORARY_PATCHES.append(patch_mamba_kernels_missing_fallback)" in _SRC
+
+
+def _scan_args():
+    return torch.ones(1, 4, 2, 4), torch.full((1, 4, 2), 0.1), -torch.ones(2), torch.ones(1, 4, 1, 2)
+
+
+def test_the_forced_reference_refuses_packed_calls(monkeypatch):
+    # Reference scan ignores seq_idx; 5.22+ refuses packed calls and the forced path must too.
+    hk = pytest.importorskip("transformers.integrations.hub_kernels")
+    if getattr(hk, "use_kernel_func_from_hub_with_fallback", None) is None:
+        # Skip because transformers < 5.15 has no hub factory to patch (is_fast_path_available gates it there).
+        pytest.skip("transformers < 5.15 has no use_kernel_func_from_hub_with_fallback")
+    integrations = sys.modules["transformers.integrations"]
+    monkeypatch.setattr(hk, "use_kernel_func_from_hub_with_fallback", hk.use_kernel_func_from_hub_with_fallback)
+    monkeypatch.setattr(integrations, "use_kernel_func_from_hub_with_fallback", hk.use_kernel_func_from_hub_with_fallback)
+    monkeypatch.setitem(sys.modules, "mamba_ssm", None)
+
+    # A modeling module imported before the patch, bound to a mamba_ssm kernel.
+    def kernel(*args, **kwargs):
+        raise AssertionError("the mamba_ssm kernel must not run")
+    kernel.__module__ = "mamba_ssm.ops.triton.ssd_combined"
+    def reference(x, *args, **kwargs):
+        return x.cumsum(1)
+    def bind(fn):
+        @functools.wraps(reference)
+        def bound(*args, **kwargs):
+            return fn(*args, **kwargs)
+        return bound
+    early = types.ModuleType("transformers.models.unsloth_test_mamba.modeling_unsloth_test_mamba")
+    early.mamba2_chunk_scan = bind(kernel)
+    monkeypatch.setitem(sys.modules, early.__name__, early)
+
+    _NS["_bind_mamba_ssm_to_torch_reference"]()
+
+    @hk.use_kernel_func_from_hub_with_fallback("mamba_chunk_scan_combined", "mamba_ssm")
+    def later(x, *args, **kwargs):
+        return x.cumsum(1)
+
+    q, dt, A, B = _scan_args()
+    packed = {"seq_idx": torch.tensor([[0, 0, 1, 1]], dtype = torch.int32)}
+    for fn in (later, early.mamba2_chunk_scan):
+        assert torch.equal(fn(q, dt, A, B, B, chunk_size = 2), q.cumsum(1))
+        with pytest.raises(ValueError, match = "packed sequences"):
+            fn(q, dt, A, B, B, chunk_size = 2, **packed)
+        with pytest.raises(ValueError, match = "packed sequences"):
+            fn(q, dt, A, B, B, chunk_size = 2, cu_seqlens = torch.tensor([0, 2, 4]))

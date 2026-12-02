@@ -126,6 +126,38 @@ def test_chunked_ce_all_ignored_matches_mean_nan():
     assert chunked_linear_cross_entropy(hidden, weight, labels, num_items_in_batch = 1).item() == 0.0
 
 
+@pytest.mark.parametrize("amp", [None, torch.bfloat16])
+def test_chunked_ce_casts_an_fp32_head_once_under_autocast(amp):
+    """The detached head misses autocast's cast cache: it is cast once per call, not twice per chunk."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from unsloth_zoo.cpu.ops import chunked_linear_cross_entropy
+
+    class HeadCasts(TorchDispatchMode):
+        count = 0
+        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+            if func is torch.ops.aten._to_copy.default and tuple(args[0].shape) in ((97, 16), (16, 97)):
+                HeadCasts.count += 1
+            return func(*args, **(kwargs or {}))
+
+    torch.manual_seed(0)
+    hidden = torch.randn(3, 11, 16, requires_grad = True)
+    weight = (torch.randn(97, 16) * 0.2).requires_grad_()
+    labels = torch.randint(0, 97, (3, 11))
+    labels[0, :4] = -100
+    with HeadCasts(), torch.autocast("cpu", dtype = amp or torch.bfloat16, enabled = amp is not None):
+        loss = chunked_linear_cross_entropy(hidden, weight, labels, chunk_rows = 5)
+    assert HeadCasts.count == (0 if amp is None else 1)
+    loss.backward()
+    h = hidden.detach().clone().requires_grad_(); w = weight.detach().clone().requires_grad_()
+    with torch.autocast("cpu", dtype = amp or torch.bfloat16, enabled = amp is not None):
+        ref = _reference(h, w, labels, None)
+    ref.backward()
+    tol = dict(atol = 1e-5, rtol = 1e-5) if amp is None else dict(atol = 2e-2, rtol = 2e-2)
+    torch.testing.assert_close(loss.float(), ref.float(), **tol)
+    torch.testing.assert_close(hidden.grad, h.grad, **tol)
+    torch.testing.assert_close(weight.grad, w.grad, **tol)
+
+
 def test_bf16_policy_override(monkeypatch):
     from unsloth_zoo.cpu import runtime
     runtime.cpu_bf16_supported.cache_clear()
@@ -227,15 +259,53 @@ def test_fp16_trainer_gets_cpu_autocast_and_grad_scaler(monkeypatch, tmp_path, d
     assert seen == [torch.float16]
 
 
-def test_cpu_training_arguments_turn_off_packing_and_gpu_optimizers(dtype_policy):
+@pytest.mark.parametrize("half", ["bf16", "fp16"])
+def test_cpu_autocast_does_not_hand_a_no_grad_cast_to_the_grad_pass(monkeypatch, tmp_path, dtype_policy, half):
+    """A no_grad forward before the grad forward in one loss (KTO's KL pass) must not leave the grad pass a detached
+    low-precision copy of a fp32 weight (a LoRA adapter): torch.autocast caches it for the whole region otherwise."""
+    from unsloth_zoo.cpu.trainer import _patch_cpu_autocast_cache, _patch_cpu_fp16_accelerator, _patch_post_init
+    from transformers import Trainer, TrainingArguments
+    dtype_policy(*(("1", "0") if half == "bf16" else ("0", "1")))
+    monkeypatch.setattr(Trainer, "create_accelerator_and_postprocess", Trainer.create_accelerator_and_postprocess)
+    monkeypatch.setattr(Trainer, "autocast_smart_context_manager", Trainer.autocast_smart_context_manager)
+    monkeypatch.setattr(TrainingArguments, "__post_init__", TrainingArguments.__post_init__)
+    _patch_cpu_fp16_accelerator(Trainer)
+    _patch_cpu_autocast_cache(Trainer)
+    _patch_post_init(TrainingArguments)
+    model = torch.nn.Sequential(torch.nn.Linear(8, 8))
+    seen = []
+    model[0].register_forward_hook(lambda m, i, o: seen.append(o.dtype))
+    args = TrainingArguments(output_dir = str(tmp_path), report_to = [], max_steps = 1, **{half: True})
+    trainer = Trainer(model = model, args = args)
+    assert trainer.accelerator.native_amp
+    prepared = trainer.accelerator.prepare(model)
+    x = torch.randn(2, 8)
+    # The trainer's loss context (transformers 4.x) and accelerate's own autocast (5.x, and every custom loop).
+    for context in (trainer.compute_loss_context_manager, trainer.accelerator.autocast):
+        model.zero_grad(set_to_none = True)
+        seen.clear()
+        with context():
+            with torch.no_grad():
+                prepared(x)
+            out = prepared(x)
+        assert seen == [{"bf16": torch.bfloat16, "fp16": torch.float16}[half]] * 2  # autocast really ran
+        out.float().sum().backward()
+        assert model[0].weight.grad is not None, context.__name__
+
+
+@pytest.mark.parametrize("packing_supported", [False, True])
+def test_cpu_training_arguments_turn_off_packing_and_gpu_optimizers(dtype_policy, monkeypatch, packing_supported):
+    """Packing / padding_free stay on only where transformers keeps packed examples apart (masking_utils + torch 2.6);
+    the trainer then still checks the model itself (test_cpu_train_speed)."""
     from types import SimpleNamespace
-    from unsloth_zoo.cpu.trainer import normalize_cpu_training_arguments
+    from unsloth_zoo.cpu import trainer
     dtype_policy("0", "0")
+    monkeypatch.setattr(trainer, "cpu_packing_supported", lambda: packing_supported)
     args = SimpleNamespace(use_cpu = False, fp16 = True, bf16 = False, optim = "paged_adamw_8bit",
                            packing = True, eval_packing = True, padding_free = True, dataloader_pin_memory = True)
-    normalize_cpu_training_arguments(args)
-    assert args.use_cpu and not args.fp16 and args.optim == "adamw_torch_fused"
-    assert not args.packing and not args.eval_packing and not args.padding_free and not args.dataloader_pin_memory
+    trainer.normalize_cpu_training_arguments(args)
+    assert args.use_cpu and not args.fp16 and args.optim == "adamw_torch_fused" and not args.dataloader_pin_memory
+    assert (args.packing, args.eval_packing, args.padding_free) == (packing_supported,) * 3
 
 
 @pytest.mark.parametrize("torch_version, expected", [("2.13.0+cpu", "adamw_torch_fused"), ("2.3.1", "adamw_torch")])
@@ -279,9 +349,12 @@ def test_moe_models_keep_their_own_loss():
 def test_cpu_backend_installs_the_datasets_path_guard():
     folder = pytest.importorskip("datasets.packaged_modules.folder_based_builder.folder_based_builder")
     from unsloth_zoo.cpu.runtime import apply_cpu_security_patches
-    assert apply_cpu_security_patches() == ["patch_datasets_folder_metadata_file_name"]
+    applied = apply_cpu_security_patches()
+    # The datasets guard runs first; other device-independent guards (deepseek_v41) follow it.
+    assert applied[0] == "patch_datasets_folder_metadata_file_name", applied
+    assert len(applied) == len(set(applied)), applied
     assert getattr(folder.FolderBasedBuilder._read_metadata, "_unsloth_file_name_guard", False)
-    apply_cpu_security_patches()  # idempotent
+    assert apply_cpu_security_patches() == applied  # idempotent
 
 
 def test_generate_accepts_a_batch_encoding_as_input_ids():
@@ -386,6 +459,52 @@ def test_chunked_sft_step_keeps_token_count():
     assert trainer._total_train_tokens == 10 and trainer._metrics["train"]["num_tokens"] == [10]
 
 
+def _sft_trainer_stub(model, loss_type = "nll", accepts = False, **extra):
+    from types import SimpleNamespace
+    trainer = SimpleNamespace(model = model, args = SimpleNamespace(loss_type = loss_type),
+                              model_accepts_loss_kwargs = accepts, compute_loss_func = None, label_smoother = None)
+    for key, value in extra.items():
+        setattr(trainer, key, value)
+    return trainer
+
+
+def test_sft_loss_counts_items_for_a_mean_loss_model():
+    """Gemma 4 / Qwen-VL declare accepts_loss_kwargs = False (their forward loss is a micro-batch mean), but the CPU
+    SFT loss (chunked CE forward, or TRL's fused head in compute_loss) divides by num_items_in_batch itself: without
+    the count, gradient accumulation and data parallel averaged per micro-batch means (rows weighted unevenly)."""
+    import trl.trainer.utils as trl_utils
+    from unsloth_zoo.cpu.trainer import _count_items_for_sft_loss
+
+    fused_head = hasattr(trl_utils, "add_fused_lm_head")
+    plain = torch.nn.Linear(2, 2)
+    trainer = _sft_trainer_stub(plain)
+    assert _count_items_for_sft_loss(trainer) is fused_head
+    assert trainer.model_accepts_loss_kwargs is fused_head
+
+    chunked = torch.nn.Linear(2, 2)
+    chunked._unsloth_cpu_chunked_ce = True
+    trainer = _sft_trainer_stub(chunked)
+    assert _count_items_for_sft_loss(trainer) is True and trainer.model_accepts_loss_kwargs is True
+
+
+@pytest.mark.parametrize("extra", [
+    {"accepts": True},
+    {"loss_type": "dft", "compute_loss_func": lambda *a, **k: None},
+    {"label_smoother": object()},
+    {"loss_type": "chunked_nll"},
+])
+def test_sft_loss_leaves_other_losses_alone(extra):
+    """A custom compute_loss_func, label smoothing (full logits, the model's own mean) or a loss TRL does not divide
+    by the count keep the model's flag; a model that already takes the count is untouched."""
+    from unsloth_zoo.cpu.trainer import _count_items_for_sft_loss
+    extra = dict(extra)
+    accepts = extra.pop("accepts", False)
+    loss_type = extra.pop("loss_type", "nll")
+    trainer = _sft_trainer_stub(torch.nn.Linear(2, 2), loss_type = loss_type, accepts = accepts, **extra)
+    assert _count_items_for_sft_loss(trainer) is False
+    assert trainer.model_accepts_loss_kwargs is accepts
+
+
 def test_chunked_loss_honours_a_custom_ignore_index():
     from unsloth_zoo.cpu.ops import patch_chunked_causal_lm_loss
     model = _tiny_llama()
@@ -427,6 +546,103 @@ def test_kv_cache_is_off_for_training_without_checkpointing():
     model.config.use_cache = True
     FastCPUModel._prepare(model, use_gradient_checkpointing = False)
     assert model.config.use_cache is False
+
+
+@pytest.mark.parametrize("targets, expected, saved", [
+    (None, ["self_attn.wq_a", "self_attn.wo_a", "mlp.up"], None),
+    (["q_proj", "o_proj", "lm_head"], ["self_attn.wq_a", "self_attn.wo_a"], ["lm_head"]),
+    ("all-linear", ["self_attn.wq_a", "self_attn.wo_a", "mlp.up"], None),
+])
+def test_lora_targets_go_through_the_models_own_remap(targets, expected, saved):
+    """A model naming its projections differently (Unsloth's native DeepSeek-V4.1) exposes unsloth_lora_target_modules;
+    the CPU get_peft_model must use it as the GPU path does, else q/k/v/o and None miss its real Linears."""
+    import torch.nn as nn
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    import peft
+    captured = {}
+    real = peft.LoraConfig.__init__
+
+    def spy(self, *args, **kwargs):
+        captured.update(kwargs)
+        raise RuntimeError("stop")
+
+    calls = []
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.wq_a, self.wo_a, self.up = nn.Linear(8, 8), nn.Linear(8, 8), nn.Linear(8, 8)
+
+        @staticmethod
+        def unsloth_lora_target_modules(target_modules, attention = True, mlp = True):
+            calls.append((target_modules, attention, mlp))
+            table = {"q_proj": ["self_attn.wq_a"], "o_proj": ["self_attn.wo_a"], "up_proj": ["mlp.up"]}
+            wanted = ["q_proj", "o_proj", "up_proj"] if target_modules in (None, "all-linear") else target_modules
+            return [t for name in wanted for t in table.get(name, [name])]
+
+    peft.LoraConfig.__init__ = spy
+    try:
+        with pytest.raises(RuntimeError, match = "stop"):
+            FastCPUModel.get_peft_model(Model(), r = 4, target_modules = targets, use_gradient_checkpointing = False)
+    finally:
+        peft.LoraConfig.__init__ = real
+    assert captured["target_modules"] == expected
+    assert captured["modules_to_save"] == saved
+    assert calls and "lm_head" not in (calls[0][0] or [])
+
+
+def _capture_cpu_lora_config(model, **kwargs):
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    import peft
+    captured = {}
+    real = peft.LoraConfig.__init__
+
+    def spy(self, *args, **config):
+        captured.update(config)
+        raise RuntimeError("stop")
+
+    peft.LoraConfig.__init__ = spy
+    try:
+        with pytest.raises(RuntimeError, match = "stop"):
+            FastCPUModel.get_peft_model(model, r = 4, use_gradient_checkpointing = False, **kwargs)
+    finally:
+        peft.LoraConfig.__init__ = real
+    return captured
+
+
+def test_lora_remap_that_returns_its_input_keeps_the_embeddings_to_save():
+    import torch.nn as nn
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_proj = nn.Linear(8, 8)
+
+        @staticmethod
+        def unsloth_lora_target_modules(target_modules, attention = True, mlp = True):
+            return target_modules
+
+    captured = _capture_cpu_lora_config(Model(), target_modules = ["q_proj", "embed_tokens", "lm_head"])
+    assert captured["target_modules"] == ["q_proj"]
+    assert captured["modules_to_save"] == ["embed_tokens", "lm_head"]
+
+
+def test_lora_remap_is_skipped_when_the_language_layers_are_not_finetuned():
+    import torch.nn as nn
+    calls = []
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_proj = nn.Linear(8, 8)
+
+        @staticmethod
+        def unsloth_lora_target_modules(target_modules, attention = True, mlp = True):
+            calls.append(target_modules)
+            return ["remapped"]
+
+    captured = _capture_cpu_lora_config(Model(), target_modules = ["q_proj"], finetune_language_layers = False)
+    assert calls == [] and captured["target_modules"] == ["q_proj"]
 
 
 def test_partial_llama_style_match_falls_back_to_the_peft_default():
@@ -747,6 +963,7 @@ def test_cpu_4bit_keeps_the_gpu_skip_modules_in_16bit(monkeypatch):
         raise Stop
     monkeypatch.setattr(loader, "_adapter_base_model", lambda *a, **k: None)
     monkeypatch.setattr(loader, "cpu_bnb_4bit_supported", lambda: True)
+    monkeypatch.setattr(loader, "available_ram", lambda: 0)  # 16-bit never fits: the 4-bit config is under test
     monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", fake_load)
     monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _StubTokenizer(64))
     with pytest.raises(Stop):
@@ -1207,8 +1424,11 @@ def test_store_frozen_linears_in_bf16_keeps_head_and_norms_fp32_and_merges_unrou
 
 
 @pytest.mark.parametrize("env, ckpt_dtype, expected", [("1", torch.bfloat16, torch.bfloat16), ("1", torch.float32, torch.float32),
-                                                       ("0", torch.bfloat16, torch.float32)])
-def test_frozen_bf16_storage_is_opt_in_and_only_for_bf16_checkpoints(monkeypatch, env, ckpt_dtype, expected):
+                                                       ("0", torch.bfloat16, torch.float32),
+                                                       # Unset on a CPU without native bf16 (fp32 training): on.
+                                                       ("", torch.bfloat16, torch.bfloat16),
+                                                       ("", torch.float32, torch.float32)])
+def test_frozen_bf16_storage_defaults_on_without_native_bf16_only_for_bf16_checkpoints(monkeypatch, env, ckpt_dtype, expected):
     import transformers
     from unsloth_zoo.cpu import loader
     seen = {}
@@ -1530,6 +1750,7 @@ def test_cpu_sft_trainer_unpickles_as_the_cpu_class_in_a_fresh_process(monkeypat
     script = "import pickle, sys; c = pickle.load(open(sys.argv[1], 'rb')); print('CPU', getattr(c, '_unsloth_cpu', False))"
     env = dict(os.environ, CUDA_VISIBLE_DEVICES = "")
     env.pop("HF_TOKEN", None)
+    env.pop("UNSLOTH_ALLOW_CPU", None)  # a real driverless host: not conftest's CUDA-shaped spoof (and ~10 s faster)
     done = subprocess.run([sys.executable, "-c", script, str(blob)], capture_output = True, text = True,
                           timeout = 300, env = env, cwd = str(tmp_path))
     assert "CPU True" in done.stdout, (done.stdout[-2000:], done.stderr[-3000:])
@@ -1568,9 +1789,7 @@ print("CPU_SFT_OK", losses)
 
 @pytest.mark.parametrize("serial_spawn", [False, True])
 def test_cpu_lora_sft_end_to_end(tmp_path, serial_spawn):
-    """FastCPUModel + stock TRL SFTTrainer, as notebooks and Studio call them: on_model_resolved,
-    SFTConfig(max_seq_length), dataset_num_proc > 1, a GPU optimizer name; trains and saves the adapter.
-    serial_spawn: unguarded script, dataset_num_proc = 1, spawn (a Pool(1) child re-imports __main__)."""
+    """SFTTrainer on FastCPUModel; with serial_spawn, dataset_num_proc = 1 (spawn re-imports __main__)."""
     import subprocess
     import sys
     from tokenizers import Tokenizer, models, pre_tokenizers
@@ -1620,3 +1839,33 @@ def test_serial_dataset_num_proc_maps_in_process(requested, seen):
     with pytest.raises(RuntimeError):
         _make_cpu_sft_trainer(Failing)(None, args)
     assert args.dataset_num_proc == 1
+
+
+def test_cpu_patches_rerun_after_the_model_load_and_before_lora(monkeypatch, tmp_path):
+    import torch.nn as nn
+    import transformers
+    from unsloth_zoo.cpu import loader, runtime
+
+    events = []
+    monkeypatch.setattr(runtime, "apply_cpu_security_patches", lambda: events.append("patches") or [])
+
+    class Stop(Exception):
+        pass
+
+    def load(*args, **kwargs):
+        events.append("load")
+        return nn.Linear(2, 2)
+
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", load)
+    monkeypatch.setattr(loader, "_clamp_to_learned_positions", lambda model, n: (_ for _ in ()).throw(Stop()))
+    with pytest.raises(Stop):
+        transformers.LlamaConfig(
+            vocab_size = 32, hidden_size = 8, intermediate_size = 16, num_hidden_layers = 1,
+            num_attention_heads = 2, num_key_value_heads = 1,
+        ).save_pretrained(tmp_path)
+        loader.FastCPUModel.from_pretrained(str(tmp_path), load_in_4bit = False)
+    assert events[:2] == ["load", "patches"]
+
+    events.clear()
+    captured = _capture_cpu_lora_config(nn.Sequential(nn.Linear(4, 4)), target_modules = ["0"])
+    assert events == ["patches"] and captured["target_modules"] == ["0"]

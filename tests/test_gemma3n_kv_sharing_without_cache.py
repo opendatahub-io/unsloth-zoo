@@ -24,7 +24,8 @@ from transformers import Gemma3nTextConfig
 
 from unsloth_zoo.temporary_patches import gemma3n as zoo_gemma3n
 
-SHARES_THROUGH_CACHE_ONLY = "shared_kv_states[self.kv_shared_layer_index]" not in inspect.getsource(modeling)
+# <= 5.5 shares KV only through the cache; 5.6+ passes shared_kv_states (keyed by layer index, by layer type from 5.23).
+SHARES_THROUGH_CACHE_ONLY = "past_key_values.shared_layers[self.kv_shared_layer_index]" in inspect.getsource(modeling)
 SHARES_THROUGH_USERDICT = "shared_kv_states = UserDict()" in inspect.getsource(modeling)
 
 
@@ -81,7 +82,6 @@ def test_the_patch_makes_an_uncached_forward_match_the_cached_one(pristine):
     assert modeling.Gemma3nTextAttention.forward is not pristine
     cached, uncached = _losses(_tiny_model())
     torch.testing.assert_close(uncached, cached)
-    # A second pass leaves the patched forward alone.
     patched = modeling.Gemma3nTextAttention.forward
     zoo_gemma3n.patch_Gemma3nTextAttention_kv_sharing()
     assert modeling.Gemma3nTextAttention.forward is patched

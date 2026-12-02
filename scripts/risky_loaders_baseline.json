@@ -34,9 +34,9 @@
       "file": "unsloth_zoo/compiler.py",
       "rule": "dynamic-import",
       "sink": "import_module",
-      "digest": "885dc7a9d18c2d47",
+      "digest": "d327daedda374223",
       "count": 1,
-      "reason": "model_type is checked against [a-z0-9_]+ first, and the import is prefix-bounded to transformers.models.<type>.modeling_<type>."
+      "reason": "model_type is checked against [a-z0-9_]+ first (in resolve_modeling_module itself), and the import is prefix-bounded to transformers.models.<type>.modeling_<type>."
     },
     {
       "file": "unsloth_zoo/compiler.py",
@@ -138,9 +138,9 @@
       "file": "unsloth_zoo/llama_cpp.py",
       "rule": "unpinned-code-fetch",
       "sink": "git-clone-unpinned",
-      "digest": "a5ae4361307c747b",
+      "digest": "d9a237f62382d340",
       "count": 1,
-      "reason": "Known residual: install_llama_cpp source-builds from upstream llama.cpp master, the same upstream trust as installing it; pinning is a separate change."
+      "reason": "Known residual: only when no unslothai/llama.cpp release resolves (the release path extracts a sha256-checked source tarball instead), install_llama_cpp clones the unslothai/llama.cpp fork's default branch; the same trust as installing its prebuilt, and pinning that fallback is a separate change."
     },
     {
       "file": "unsloth_zoo/mlx/compile.py",
@@ -185,18 +185,26 @@
     {
       "file": "unsloth_zoo/mlx/loader.py",
       "rule": "dynamic-import",
-      "sink": "__import__",
-      "digest": "6a41e8f101f60025",
+      "sink": "import_module",
+      "digest": "0970017c63eaedce",
       "count": 1,
-      "reason": "Iterates fixed mlx_lm.tuner module names."
+      "reason": "Module of a processor class that already resolved inside mlx_vlm / transformers (its __module__)."
     },
     {
       "file": "unsloth_zoo/mlx/loader.py",
       "rule": "dynamic-import",
       "sink": "import_module",
-      "digest": "0970017c63eaedce",
+      "digest": "3d2acc32fae28e7e",
       "count": 1,
-      "reason": "Module of a processor class that already resolved inside mlx_vlm / transformers (its __module__)."
+      "reason": "Transformers model package named by transformers' own IMAGE_PROCESSOR_MAPPING_NAMES, under transformers.models."
+    },
+    {
+      "file": "unsloth_zoo/mlx/loader.py",
+      "rule": "dynamic-import",
+      "sink": "import_module",
+      "digest": "428d251c9f7207d8",
+      "count": 1,
+      "reason": "Submodule of a transformers model package, named by that package's own _class_to_module."
     },
     {
       "file": "unsloth_zoo/mlx/loader.py",
@@ -229,6 +237,14 @@
       "digest": "fea2047581ef8e72",
       "count": 1,
       "reason": "Module name comes from a fixed tuple or table in this file, not from a model, request or download."
+    },
+    {
+      "file": "unsloth_zoo/mlx/runtime.py",
+      "rule": "dynamic-import",
+      "sink": "spec_from_file_location",
+      "digest": "2873677cf12e8082",
+      "count": 1,
+      "reason": "Loads unsloth_zoo's own temporary_patches/datasets_folder_metadata.py by a path built from this package's directory; no model, request or download chooses it."
     },
     {
       "file": "unsloth_zoo/mlx/speculative.py",
@@ -266,9 +282,9 @@
       "file": "unsloth_zoo/mlx/utils.py",
       "rule": "unpinned-code-fetch",
       "sink": "git-clone-unpinned",
-      "digest": "a565552d9206c779",
+      "digest": "03caac85fc21fa13",
       "count": 1,
-      "reason": "Known residual: the macOS source build clones llama.cpp master, the same upstream trust as installing it; pinning is a separate change."
+      "reason": "Known residual: only when no unslothai/llama.cpp release resolves (the release path extracts a sha256-checked source tarball instead), the macOS source build clones the unslothai/llama.cpp fork's default branch; the same trust as installing its prebuilt, and pinning that fallback is a separate change."
     },
     {
       "file": "unsloth_zoo/patching_utils.py",
@@ -311,6 +327,14 @@
       "reason": "Reads back a .pt file this function just wrote with torch.save into a temporary location; never a downloaded file."
     },
     {
+      "file": "unsloth_zoo/sparse_mqa_kernel.py",
+      "rule": "dynamic-import",
+      "sink": "spec_from_file_location",
+      "digest": "81a60b8eabc5e5c0",
+      "count": 1,
+      "reason": "Loads the fixed file kernels/large_head_attention.py of the installed unsloth package (found via find_spec(\"unsloth\") without importing it), never a user-supplied path."
+    },
+    {
       "file": "unsloth_zoo/speculative/__init__.py",
       "rule": "dynamic-import",
       "sink": "import_module",
@@ -341,6 +365,14 @@
       "digest": "37f520ba5b9ea0dc",
       "count": 1,
       "reason": "Iterates the fixed _EXPORT_SUBMODULES of the vendored fla package."
+    },
+    {
+      "file": "unsloth_zoo/temporary_patches/fla_vendor.py",
+      "rule": "dynamic-import",
+      "sink": "import_module",
+      "digest": "59e72c01edb14c86",
+      "count": 1,
+      "reason": "Imports transformers.models.{model}.modeling_{model} for model in the fixed (qwen3_next, qwen3_5, qwen3_5_moe) tuple, to read transformers' own pure-torch gated delta rule."
     },
     {
       "file": "unsloth_zoo/temporary_patches/fla_vendor.py",
@@ -389,6 +421,14 @@
       "digest": "ca551df69c498e93",
       "count": 1,
       "reason": "Submodule of the installed triton_kernels package (its own __name__ plus a fixed suffix)."
+    },
+    {
+      "file": "unsloth_zoo/temporary_patches/inkling2.py",
+      "rule": "dynamic-import",
+      "sink": "import_module",
+      "digest": "59e72c01edb14c86",
+      "count": 1,
+      "reason": "The Inkling 2 transformers expert modules, from the fixed INKLING2_EXPERT_CLASSES tuple of two literal names (transformers.models.inkling2.modeling_inkling2, transformers.models.inkling2_loop.modeling_inkling2_loop), not external input."
     },
     {
       "file": "unsloth_zoo/temporary_patches/misc.py",
@@ -519,6 +559,22 @@
       "reason": "Submodule of the installed triton_kernels package (its own __name__ plus a fixed suffix)."
     },
     {
+      "file": "unsloth_zoo/vllm_qwen4_exp.py",
+      "rule": "dynamic-import",
+      "sink": "__import__",
+      "digest": "1dc350e70b1b2c25",
+      "count": 1,
+      "reason": "patch_vllm_qwen4_exp imports from a fixed tuple of vLLM's own qwen4_exp nvidia / amd module paths; nothing comes from config or user input."
+    },
+    {
+      "file": "unsloth_zoo/vllm_qwen4_exp.py",
+      "rule": "dynamic-import",
+      "sink": "__import__",
+      "digest": "22622b234fd10a80",
+      "count": 1,
+      "reason": "patch_vllm_qwen4_exp imports from a fixed tuple of vLLM's own qwen4_exp nvidia / amd module paths; nothing comes from config or user input."
+    },
+    {
       "file": "unsloth_zoo/vllm_utils.py",
       "rule": "dynamic-import",
       "sink": "__import__",
@@ -533,14 +589,6 @@
       "digest": "197b2447d30d6dfd",
       "count": 1,
       "reason": "Imports a vLLM model module named in the fixed _REPLAYSSM_MAMBA2_MODELS table."
-    },
-    {
-      "file": "unsloth_zoo/vllm_utils.py",
-      "rule": "dynamic-import",
-      "sink": "import_module",
-      "digest": "54cfcec6d18cb37d",
-      "count": 1,
-      "reason": "Fixed vLLM bitsandbytes module path held in a local."
     },
     {
       "file": "unsloth_zoo_downloads/hf_xet_fallback.py",

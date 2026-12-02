@@ -42,7 +42,23 @@ from .vlm_tokens import IMAGE_TOKENS, AUDIO_TOKENS
 
 import torch
 import numpy as np
-from PIL import Image, ImageOps
+try:
+    from PIL import Image, ImageOps
+except ImportError:  # pillow is a declared dependency; a --no-deps install can still lack it
+
+    class _MissingPillow:
+        """Stands in for PIL until an image is touched, so importing Unsloth never needs pillow."""
+
+        def __init__(self, name):
+            self._name = name
+
+        def __getattr__(self, attr):
+            raise ImportError(
+                f"Unsloth: images need pillow (`{self._name}.{attr}`), which is not installed. "
+                "Install it with `pip install pillow`."
+            )
+
+    Image, ImageOps = _MissingPillow("PIL.Image"), _MissingPillow("PIL.ImageOps")
 import base64
 import contextvars
 from io import BytesIO
@@ -80,7 +96,6 @@ MIN_PIXELS = 4 * 28 * 28
 MAX_PIXELS = 16384 * 28 * 28
 MAX_RATIO = 200
 
-# Fire degenerate-aspect warning once per process.
 _WARNED_DEGENERATE_ASPECT = False
 
 VIDEO_MIN_PIXELS = 128 * 28 * 28
@@ -120,9 +135,7 @@ def resolve_file_uri_to_path(path):
     return url2pathname(path_part) or path
 
 
-# Dataset rows carry arbitrary http(s) URLs fetched server-side, so without a destination check they can reach
-# 127.0.0.1, the LAN or the metadata endpoint; public URLs and local files are unaffected; serving media from a private
-# host needs UNSLOTH_ALLOW_PRIVATE_URL_FETCH=1
+# Server-side dataset URL fetches block private hosts unless UNSLOTH_ALLOW_PRIVATE_URL_FETCH=1.
 UNSLOTH_ALLOW_PRIVATE_URL_FETCH_VAR = "UNSLOTH_ALLOW_PRIVATE_URL_FETCH"
 UNSLOTH_MAX_MEDIA_DOWNLOAD_MB_VAR   = "UNSLOTH_MAX_MEDIA_DOWNLOAD_MB"
 _MAX_MEDIA_REDIRECTS = 5
@@ -136,8 +149,7 @@ _BLOCKED_CIDRS = (
     "::/128", "::1/128", "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8",
 )
 
-# Metadata services answer on a fixed name too, which is what a configured HTTP
-# proxy resolves instead of us.
+# Metadata services answer on fixed names too; a configured proxy resolves them instead of us.
 _BLOCKED_HOSTNAMES = frozenset((
     "metadata.google.internal", "metadata.goog", "metadata",
     "instance-data", "instance-data.ec2.internal",
@@ -175,7 +187,6 @@ def _is_blocked_ip(ip) -> bool:
         return True
     for network in _blocked_networks():
         if ip.version == network.version and ip in network: return True
-    # IPv4-mapped / 6to4 wrappers around an internal v4 address
     mapped = getattr(ip, "ipv4_mapped", None) or getattr(ip, "sixtofour", None)
     if mapped is not None and _is_blocked_ip(mapped): return True
     return False
@@ -359,8 +370,7 @@ def _check_fetchable_url(url: str):
     return (_host_forms(host), tuple(str(ip) for ip in addresses or ()))
 
 
-# Resolving twice (check, then HTTP client) lets an attacker answer the two lookups differently (public, then private);
-# connect to the checked address but keep the hostname for Host, SNI and certificate checks.
+# Resolving twice allows rebinding; dial the checked IP, keep hostname for Host, SNI, certs.
 _PINNED_ADDRESSES = contextvars.ContextVar("unsloth_pinned_addresses", default = None)
 # The address is not ours to choose here: the guard is off, or a proxy picks it.
 _UNPINNED = "unsloth_unpinned"
@@ -450,9 +460,16 @@ def _pinned_adapter_class():
     return _PinnedAddressAdapter
 
 
+def _resolve_no_redirects(*args, **kwargs):
+    return iter(())
+
+
 def _guarded_session():
     """A session whose connections only reach addresses the guard checked."""
     session = requests.Session()
+    # Hops are followed by hand (allow_redirects=False), but requests still reads each redirect's whole body into
+    # memory to precompute `response.next`, past the download cap. No redirect is ever resolved by requests here.
+    session.resolve_redirects = _resolve_no_redirects
     try:
         adapter_class = _pinned_adapter_class()
     except Exception as exception:
@@ -466,6 +483,44 @@ def _guarded_session():
     for prefix in ("http://", "https://"):
         session.mount(prefix, adapter_class())
     return session
+
+
+def _no_media_auth(request):
+    # A set auth stops requests from filling one in from ~/.netrc.
+    return request
+
+
+def _netrc_names_host(host) -> bool:
+    # Same file requests reads (NETRC, else ~/.netrc, ~/_netrc); only an explicit `machine` line counts, never `default`.
+    import netrc
+    location = os.environ.get("NETRC")
+    paths = (os.path.expanduser(location),) if location else (os.path.expanduser("~/.netrc"), os.path.expanduser("~/_netrc"))
+    for path in paths:
+        if not os.path.exists(path): continue
+        try:
+            return host != "default" and host in netrc.netrc(path).hosts
+        except Exception:
+            return False
+    return False
+
+
+def _media_auth(url):
+    """Auth for one media hop. A dataset names the host, so a netrc `default` entry or a plain-http URL must not
+    receive the user's saved credentials; an https host the netrc names explicitly keeps them, as do credentials
+    written into the URL itself. Proxies (trust_env) are unaffected."""
+    from urllib.parse import urlsplit
+    parts = urlsplit(url)
+    if parts.username or parts.password:
+        return requests.auth.HTTPBasicAuth(*requests.utils.get_auth_from_url(url))
+    if parts.scheme != "https" or not parts.hostname:
+        return _no_media_auth
+    try:
+        auth = requests.utils.get_netrc_auth(url)
+    except Exception:
+        auth = None
+    if auth and _netrc_names_host(parts.hostname):
+        return auth
+    return _no_media_auth
 
 
 def _stream_guarded_media(url: str, sink, timeout: int = 30) -> int:
@@ -485,7 +540,10 @@ def _stream_guarded_media(url: str, sink, timeout: int = 30) -> int:
             # Each redirect hop is checked and connects to the address that check resolved, so a redirect cannot be rebound either.
             token = _PINNED_ADDRESSES.set(_check_fetchable_url(current))
             try:
-                response = session.get(current, stream = True, timeout = timeout, allow_redirects = False)
+                response = session.get(
+                    current, stream = True, timeout = timeout, allow_redirects = False,
+                    auth = _media_auth(current),
+                )
                 try:
                     if response.is_redirect or response.is_permanent_redirect:
                         location = response.headers.get("location")
@@ -544,7 +602,6 @@ def fetch_remote_media_to_file(url: str, timeout: int = 30) -> str:
         except OSError: pass
         raise
     return handle.name
-    raise ValueError(f"Unsloth: Too many redirects while fetching `{url}`")
 
 
 def round_by_factor(number: int, factor: int) -> int:
@@ -588,6 +645,20 @@ def smart_resize(
     return h_bar, w_bar
 
 
+def _refuse_network_share_image(path):
+    # Windows os.path.isfile on UNC opens SMB; PIL opens bytes/PathLike, so check decoded form.
+    try:
+        name = os.fsdecode(path) if isinstance(path, (bytes, os.PathLike)) else path
+    except Exception:
+        name = path
+    if isinstance(name, str) and _is_network_share(name) and not _allow_private_url_fetch():
+        raise ValueError(
+            f"Unsloth: Refusing an image path on a network share: `{path}`. "
+            f"Set {UNSLOTH_ALLOW_PRIVATE_URL_FETCH_VAR}=1 to load images from shares you trust."
+        )
+    return path
+
+
 def _decode_image(image) -> Image.Image:
     # datasets Image(decode=False) rows are {"bytes": None, "path": <str>}; the path may be a URL.
     if isinstance(image, dict) and not image.get("bytes") and isinstance(image.get("path"), str):
@@ -601,13 +672,13 @@ def _decode_image(image) -> Image.Image:
         if image.startswith("http://") or image.startswith("https://"):
             image_obj = Image.open(fetch_remote_media_bytes(image))
         elif image.startswith("file://"):
-            image_obj = Image.open(resolve_file_uri_to_path(image))
+            image_obj = Image.open(_refuse_network_share_image(resolve_file_uri_to_path(image)))
         elif image.startswith("data:image"):
             if "base64," in image:
                 _, base64_data = image.split("base64,", 1)
                 data = base64.b64decode(base64_data)
                 image_obj = Image.open(BytesIO(data))
-        elif os.path.isfile(image):
+        elif os.path.isfile(_refuse_network_share_image(image)):
             image_obj = Image.open(image)
         else:
             # Bare base64, as transformers.image_utils.load_image accepts; else surface the missing path.
@@ -621,7 +692,7 @@ def _decode_image(image) -> Image.Image:
         if "bytes" in image and image["bytes"]:
             image_obj = Image.open(BytesIO(image["bytes"]))
         elif "path" in image and image["path"]:
-            image_obj = Image.open(image["path"])
+            image_obj = Image.open(_refuse_network_share_image(image["path"]))
         elif "url" in image and image["url"]:
             image_obj = Image.open(fetch_remote_media_bytes(image["url"]))
 
@@ -755,23 +826,26 @@ def _read_video_torchvision(
     Returns a (T, C, H, W) tensor and the sample fps.
     """
     video_path = resolve_file_uri_to_path(ele["video"])
-    if version.parse(torchvision.__version__) < version.parse("0.19.0"):
+    if HAS_TORCHVISION and version.parse(torchvision.__version__) < version.parse("0.19.0"):
         if "http://" in video_path or "https://" in video_path:
             warnings.warn("torchvision < 0.19.0 does not support http/https video path, please upgrade to 0.19.0.")
     st = time.time()
-    try:
-        video, audio, info = io.read_video(
-            video_path,
-            start_pts=ele.get("video_start", 0.0),
-            end_pts=ele.get("video_end", None),
-            pts_unit="sec",
-            output_format="TCHW",
-        )
-    except TypeError as exc:
-        # torchvision's read_video passes av.open(..., metadata_errors="ignore"), which PyAV 19
-        # removed, so every read fails before decoding. Decode the same range with PyAV directly.
-        if "metadata_errors" not in str(exc):
-            raise
+    info = None
+    if _torchvision_read_video() is not None:
+        try:
+            video, audio, info = io.read_video(
+                video_path,
+                start_pts=ele.get("video_start", 0.0),
+                end_pts=ele.get("video_end", None),
+                pts_unit="sec",
+                output_format="TCHW",
+            )
+        except TypeError as exc:
+            # PyAV 19 removed av.open(metadata_errors=...), which read_video passes.
+            if "metadata_errors" not in str(exc):
+                raise
+    if info is None:
+        # No torchvision, no io.read_video (e.g. torchvision 0.29), or PyAV 19.
         video, info = _read_video_pyav(
             video_path, ele.get("video_start", 0.0), ele.get("video_end", None),
             sample=lambda total_frames, video_fps: _sample_frame_indices(ele, total_frames, video_fps),
@@ -928,10 +1002,111 @@ def _read_video_torchcodec(
     return video, sample_fps
 
 
+def _resize_video(video: torch.Tensor, height: int, width: int) -> torch.Tensor:
+    if HAS_TORCHVISION:
+        return transforms.functional.resize(
+            video, [height, width], interpolation=InterpolationMode.BICUBIC, antialias=True,
+        )
+    # Bit-identical to torchvision's tensor resize: float bicubic + antialias, round, clamp.
+    out = torch.nn.functional.interpolate(
+        video.float(), size=(height, width), mode="bicubic", align_corners=False, antialias=True,
+    )
+    if not video.is_floating_point():
+        out = out.round_().clamp_(torch.iinfo(video.dtype).min, torch.iinfo(video.dtype).max)
+    return out.to(video.dtype)
+
+
+def _torchvision_read_video():
+    return getattr(io, "read_video", None) if HAS_TORCHVISION else None
+
+
+def _module_available(name: str) -> bool:
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _read_video_cv2(
+    ele: dict,
+) -> tuple[torch.Tensor, float]:
+    """(T, C, H, W) uint8 frames + sample fps via OpenCV, which mlx-vlm depends on (Apple Silicon has no other decoder)."""
+    import cv2
+
+    video_path = resolve_file_uri_to_path(ele["video"])
+    st = time.time()
+
+    def _count_frames():
+        cap = cv2.VideoCapture(video_path)
+        try:
+            n = 0
+            while cap.grab():
+                n += 1
+            return n
+        finally:
+            cap.release()
+
+    def _decode(expected_total):
+        cap = cv2.VideoCapture(video_path)
+        try:
+            if not cap.isOpened():
+                raise ValueError(f"Unsloth: OpenCV could not open video `{video_path}`.")
+            video_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+            total = expected_total or int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            if total <= 0:
+                # Streams without an index report 0 (or -1): count by decoding.
+                total = _count_frames()
+            try:
+                start_frame, end_frame, span = calculate_video_frame_range(ele, total, video_fps)
+                nframes = smart_nframes(ele, total_frames=span, video_fps=video_fps)
+            except ValueError:
+                # The request may only be invalid against the container's estimate: recount once, then judge.
+                counted = _count_frames() if expected_total is None else total
+                if counted == total:
+                    raise
+                return _decode(counted)
+            idx = torch.linspace(start_frame, end_frame, nframes).round().long().tolist()
+            wanted = {}
+            for i in idx:
+                wanted[i] = wanted.get(i, 0) + 1
+            frames, seen = [], 0
+            while seen <= idx[-1] and cap.grab():
+                if seen in wanted:
+                    ok, frame = cap.retrieve()
+                    if not ok:
+                        break
+                    frames.extend([cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)] * wanted[seen])
+                seen += 1
+            if expected_total is None and seen == total and cap.grab():
+                # The container under-reported its length: count the rest so the caller resamples the whole clip.
+                seen += 1
+                while cap.grab():
+                    seen += 1
+                return [], len(idx), seen, span, nframes, video_fps
+            return frames, len(idx), seen, span, nframes, video_fps
+        finally:
+            cap.release()
+
+    frames, want, seen, span, nframes, video_fps = _decode(None)
+    if len(frames) < want and seen > 0:
+        # CAP_PROP_FRAME_COUNT is a container estimate; resample on the frames that decoded.
+        frames, want, seen, span, nframes, video_fps = _decode(seen)
+    if len(frames) < want:
+        raise ValueError(f"Unsloth: OpenCV decoded {len(frames)} of {want} frames from `{video_path}`.")
+    video = torch.from_numpy(np.stack(frames)).permute(0, 3, 1, 2).contiguous()
+    if UNSLOTH_ENABLE_LOGGING:
+        logger.info(f"Unsloth: cv2:  {video_path=}, {span=}, {video_fps=}, time={time.time() - st:.3f}s")
+    return video, nframes / max(span, 1e-6) * video_fps
+
+
 VIDEO_READER_BACKENDS = {
     "decord": _read_video_decord,
     "torchvision": _read_video_torchvision,
     "torchcodec": _read_video_torchcodec,
+    "pyav": _read_video_torchvision,
+    "cv2": _read_video_cv2,
 }
 
 FORCE_UNSLOTH_VIDEO_READER = os.getenv("FORCE_UNSLOTH_VIDEO_READER", None)
@@ -945,10 +1120,17 @@ def get_video_reader_backend() -> str:
         video_reader_backend = "decord"
     elif is_torchcodec_available():
         video_reader_backend = "torchcodec"
+    elif _torchvision_read_video() is not None and (_module_available("av") or not _module_available("cv2")):
+        # read_video decodes through PyAV.
+        video_reader_backend = "torchvision"
+    elif _module_available("av"):
+        video_reader_backend = "pyav"
+    elif _module_available("cv2"):
+        video_reader_backend = "cv2"
     elif HAS_TORCHVISION:
         video_reader_backend = "torchvision"
     else:
-        raise ValueError("Unsloth: No video reader backend available, please install decord or torchvision or torchcodec to process video inputs.")
+        raise ValueError("Unsloth: No video reader backend available, please install decord, torchcodec, torchvision, av or opencv-python to process video inputs.")
     if UNSLOTH_ENABLE_LOGGING:
         logger.info(f"Unsloth: unsloth_zoo/vision_utils using {video_reader_backend} to read video.")
     return video_reader_backend
@@ -1016,7 +1198,11 @@ def _data_uri_head(source: str) -> bytes:
     from urllib.parse import unquote_to_bytes
 
     header, _, payload = source.partition(",")
-    if header.lower().endswith(";base64"):
+    # As FFmpeg's data_uri.c: any parameter that case-insensitively prefixes "base64" selects base64.
+    params = header.split(";")[1:]
+    if params and params[-1] == "":
+        params.pop()  # a trailing ';' ends the loop before an empty parameter
+    if any("base64".startswith(p.lower()) for p in params):
         chunk = re.sub(r"\s", "", payload[:256])
         try:
             return base64.b64decode(chunk[: len(chunk) // 4 * 4], validate = False)
@@ -1054,10 +1240,19 @@ def fetch_video(ele: dict, image_factor: int = IMAGE_FACTOR, return_video_sample
                 f"Unsloth: Refusing a video path on a network share: `{source}`. "
                 f"Set {UNSLOTH_ALLOW_PRIVATE_URL_FETCH_VAR}=1 to load videos from shares you trust."
             )
+        else:
+            # A local playlist makes ffmpeg open its entries itself (file://host/share included), as a downloaded one would.
+            local_path = resolve_file_uri_to_path(source)
+            if os.path.isfile(local_path):
+                _refuse_playlist(local_path, source)
         try:
             try:
                 video, sample_fps = VIDEO_READER_BACKENDS[video_reader_backend](ele)
             except Exception as e:
+                if video_reader_backend in ("torchvision", "pyav") or not (
+                    _torchvision_read_video() is not None or _module_available("av")
+                ):
+                    raise
                 if UNSLOTH_ENABLE_LOGGING:
                     logger.warning(f"Unsloth: video_reader_backend {video_reader_backend} error, use torchvision as default, msg: {e}")
                 video, sample_fps = VIDEO_READER_BACKENDS["torchvision"](ele)
@@ -1092,12 +1287,7 @@ def fetch_video(ele: dict, image_factor: int = IMAGE_FACTOR, return_video_sample
                 min_pixels=min_pixels,
                 max_pixels=max_pixels,
             )
-        video = transforms.functional.resize(
-            video,
-            [resized_height, resized_width],
-            interpolation=InterpolationMode.BICUBIC,
-            antialias=True,
-        )
+        video = _resize_video(video, resized_height, resized_width)
         if return_video_sample_fps:
             return video, sample_fps
         return video
@@ -1344,7 +1534,6 @@ def process_vision_info(
     
     vision_infos = extract_vision_info(conversations)
    
-    ## Read images or videos
     image_inputs = []
     video_inputs = []
     video_sample_fps_list = []
@@ -1367,15 +1556,25 @@ def process_vision_info(
     return image_inputs, video_inputs
 
 
+def _declared_placeholder_tokens(defaults, tokenizer, processor, names):
+    # Some processors (Inkling 2: <|unused_200054|>, Audio Flamingo 3: <sound>) keep the placeholder on the processor only.
+    tokens = list(defaults)
+    for owner in (tokenizer, processor):
+        for name in names:
+            token = getattr(owner, name, None)
+            if isinstance(token, str) and token and token not in tokens:
+                tokens.append(token)
+    return tokens
+
+
 def get_padding_tokens_ids(tokenizer):
     global IMAGE_TOKENS, AUDIO_TOKENS
 
+    processor = tokenizer
     tokenizer = tokenizer.tokenizer if hasattr(tokenizer, "tokenizer") else tokenizer
-    placeholder_tokens = IMAGE_TOKENS + AUDIO_TOKENS
-    if hasattr(tokenizer, "image_token"):
-        placeholder_tokens = placeholder_tokens + [tokenizer.image_token]
-    if hasattr(tokenizer, "audio_token"):
-        placeholder_tokens = placeholder_tokens + [tokenizer.audio_token]
+    placeholder_tokens = _declared_placeholder_tokens(
+        IMAGE_TOKENS + AUDIO_TOKENS, tokenizer, processor, ("image_token", "video_token", "audio_token"),
+    )
 
     padding_token_ids = tokenizer.convert_tokens_to_ids(placeholder_tokens)
     # Tokens missing from this tokenizer map to the unk id, so unk is not masked from loss (mirrors mlx/utils.py); pad_token_id is added separately below.
@@ -1406,8 +1605,10 @@ def _get_dtype(dtype):
         print(f"Unsloth: {dtype} is not recognized, so we'll default to None")
         return None
 
-import PIL.Image
-LANCZOS = PIL.Image.Resampling.LANCZOS
+try:
+    LANCZOS = Image.Resampling.LANCZOS
+except ImportError:
+    LANCZOS = None  # no pillow: resize is never reached, every image path needs PIL first
 from .dataset_utils import train_on_responses_only as _train_on_responses_only
 
 
@@ -1790,6 +1991,28 @@ def _generation_prompt_fuses_answer(processor, chat_template_kwargs = None) -> b
 pass
 
 
+class _ImageSide:
+    """The image side the collator resizes against: 0 / 1 = that side, "max" / "min" = the larger / smaller."""
+    __slots__ = ("dimension",)
+
+    def __init__(self, dimension):
+        self.dimension = dimension
+
+    def __getstate__(self):
+        return (self.dimension,)  # never falsy: pickle skips __setstate__ for a false state (dimension 0)
+
+    def __setstate__(self, state):
+        self.dimension = state[0]
+
+    def __call__(self, image):
+        if self.dimension == "max":
+            return max(image.size[0], image.size[1])
+        if self.dimension == "min":
+            return min(image.size[0], image.size[1])
+        return image.size[self.dimension]
+pass
+
+
 class UnslothVisionDataCollator:
     # All Unsloth Zoo code licensed under LGPLv3
     __slots__ = (
@@ -1923,21 +2146,16 @@ class UnslothVisionDataCollator:
                 "Unsloth: resize_dimension accepts 0, 1, 'max' or 'min'\n"\
                 "For example 0 resizes the first dimension, 1 the second, 'max' resizes based on the max of height width, 'min' the min size"
             )
-        elif resize_dimension in [0, 1]:
-            self.size_func = lambda x: x.size[resize_dimension]
-        elif resize_dimension == 'max':
-            self.size_func = lambda x: max(x.size[0], x.size[1])
-        elif resize_dimension == 'min':
-            self.size_func = lambda x: min(x.size[0], x.size[1])
+        else:
+            # Picklable (not a lambda): spawn DataLoader workers (Windows, macOS) pickle the collator.
+            self.size_func = _ImageSide(resize_dimension)
         self.resize_dimension = resize_dimension
 
-        # Sequence lengths
         if max_seq_length is None:
             if hasattr(model, "max_seq_length"): max_seq_length = model.max_seq_length
         self.max_seq_length = max(max_seq_length, 0) if type(max_seq_length) is int else None
         self.truncation = self.max_seq_length is not None
 
-        # Train on reponses if provided
         if train_on_responses_only:
             assert(isinstance(instruction_part, str) and isinstance(response_part, str))
             self.train_on_responses_only = _train_on_responses_only(
@@ -2040,9 +2258,8 @@ class UnslothVisionDataCollator:
             audio = self._extract_audio_for_example(example, messages)
             audios.extend(audio)
 
-        # With audio, omit max_length/truncation from the top-level processor call: _merge_kwargs broadcasts them into
-        # audio_kwargs, which truncates the waveform to max_length samples instead of leaving it intact; truncate
-        # input_ids manually after the call.
+        # With audio, omit max_length/truncation from the top-level call: _merge_kwargs broadcasts
+        # them into audio_kwargs, truncating the waveform; truncate input_ids manually.
         proc_kwargs = dict(
             text=texts,
             padding=True,
@@ -2050,7 +2267,6 @@ class UnslothVisionDataCollator:
             add_special_tokens=False,
         )
         if not audios:
-            # Safe to pass truncation kwargs top-level when no audio is involved
             proc_kwargs["truncation"] = self.truncation
             proc_kwargs["max_length"] = self.max_seq_length
         has_images = any(len(x) > 0 for x in images)
@@ -2080,7 +2296,6 @@ class UnslothVisionDataCollator:
         if 'pixel_values_videos' in batch:
             batch = self._cast_pixel_values_dtype_inplace(batch, 'pixel_values_videos')
 
-        # Mask image tokens and pad tokens
         labels = batch["input_ids"].clone()
         padding_ids = self._get_padding_token_ids_on_device(labels.device)
         labels[torch.isin(labels, padding_ids)] = self.ignore_index
@@ -2183,8 +2398,7 @@ class UnslothVisionDataCollator:
                 and "videos" not in proc_kwargs and "audio" not in proc_kwargs
             ):
                 return self._call_processor_mixed_rows(proc_kwargs)
-            # Nemotron Omni returns per-image pixel tensors BatchFeature cannot stack; the error reads Unable to convert
-            # output on transformers 5.x, Unable to create tensor on 4.x.
+            # BatchFeature can't stack Nemotron Omni pixels; error text differs on 4.x vs 5.x.
             if not has_images or not any(m in str(e) for m in ("Unable to convert output", "Unable to create tensor")):
                 raise
             proc_kwargs = dict(proc_kwargs, return_tensors = None)
@@ -2321,7 +2535,6 @@ class UnslothVisionDataCollator:
                     if clip is not None:
                         clips.append(clip)
         else:
-            # Raw ndarray or other single-clip value
             clips = [audio_val]
         return self._normalize_audio_clips(clips)
 
@@ -2363,9 +2576,7 @@ class UnslothVisionDataCollator:
             if k in batch and isinstance(batch[k], torch.Tensor) and batch[k].shape[-1] == seq_len
         ]
         tok = getattr(self.processor, "tokenizer", self.processor)
-        audio_tokens = list(AUDIO_TOKENS)
-        if getattr(tok, "audio_token", None) is not None:
-            audio_tokens.append(tok.audio_token)
+        audio_tokens = _declared_placeholder_tokens(AUDIO_TOKENS, tok, self.processor, ("audio_token",))
         # Audio strings missing from this tokenizer map to unk (as get_padding_tokens_ids does); excluding unk keeps a
         # truncated unk text token from being miscounted as audio and tripping the alignment check.
         unk_id = getattr(tok, "unk_token_id", None)
@@ -2426,9 +2637,7 @@ class UnslothVisionDataCollator:
 
         if image is None or self.image_size is None or (isinstance(self.image_size, (tuple, list)) and len(self.image_size) == 0):
             return image or []
-        # Resize images
         image_size = self.image_size
-        # Hoist loop invariants.
         is_tuple = type(image_size) is tuple
         snap = self.snap_to_patch_size
         if snap:
@@ -2642,7 +2851,6 @@ class UnslothVisionDataCollator:
         for ex in examples:
             p, c = ex["prompt"], ex["completion"]
 
-            # Determine chat vs plain for each side
             is_p_msgs = isinstance(p, list) and (len(p) == 0 or isinstance(p[0], dict))
             is_c_msgs = isinstance(c, list) and (len(c) == 0 or isinstance(c[0], dict))
 
@@ -2735,7 +2943,6 @@ class UnslothVisionDataCollator:
         else:
             token_type_ids = None
 
-        # Flush to tokenizer default padding side
         pad_id = self._pad_token_id_or_fail()
         flush_side = self._tokenizer_padding_side()
         pre_flush = (attention_mask, input_ids)
@@ -2744,7 +2951,6 @@ class UnslothVisionDataCollator:
                 attention_mask, input_ids, flush_side, pad_id, (completion_mask, token_type_ids)
             )
 
-            # Truncate with side awareness
             if self.max_seq_length is not None:
                 input_ids, attention_mask, completion_mask, token_type_ids = self._truncate_by_side(
                     input_ids, attention_mask, completion_mask, flush_side, self.max_seq_length, token_type_ids=token_type_ids
@@ -2760,7 +2966,6 @@ class UnslothVisionDataCollator:
                 attention_mask, input_ids, flush_side, pad_id, (completion_mask,)
             )
 
-            # Truncate with side awareness
             if self.max_seq_length is not None:
                 input_ids, attention_mask, completion_mask = self._truncate_by_side(
                     input_ids, attention_mask, completion_mask, flush_side, self.max_seq_length

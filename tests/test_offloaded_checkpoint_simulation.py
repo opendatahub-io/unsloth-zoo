@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU-only offloaded checkpoint shim tests, so they also run on macOS and Windows; the GPU counterpart with real
-pinned-buffer offload is test_offloaded_checkpoint_rng.py."""
+"""CPU-only so they run on macOS and Windows; the GPU twin is test_offloaded_checkpoint_rng.py."""
 import functools
 import inspect
 
@@ -242,14 +241,16 @@ def test_use_reentrant_false_is_accepted_and_ignored(gc_module):
     torch.testing.assert_close(x.grad, torch.full_like(x, 5.0))
 
 
-@pytest.mark.parametrize("initial", [None, []], ids = ["unpatched-to-None", "empty-list"])
+@pytest.mark.parametrize("initial", [None, []], ids = ["unpatched-to-None", "import-time-empty-list"])
 def test_buffers_are_reinitialised_when_absent(gc_module, monkeypatch, initial):
-    """unpatch nulls the buffers, so None - not [] - is the normal starting state."""
+    """Buffers reinit when absent: None (not []) is the normal starting state after unpatch."""
     monkeypatch.setattr(gc_module, "CPU_BUFFERS", initial, raising = False)
+    monkeypatch.setattr(gc_module, "GPU_BUFFERS", None, raising = False)
     called = []
     def fake_init(dtype = None):
         called.append(dtype)
         gc_module.CPU_BUFFERS = [torch.empty(0)]
+        gc_module.GPU_BUFFERS = []
     monkeypatch.setattr(gc_module, "initialize_unsloth_gradient_checkpointing", fake_init)
 
     x = torch.randn(2, 4, requires_grad = True)
@@ -258,7 +259,10 @@ def test_buffers_are_reinitialised_when_absent(gc_module, monkeypatch, initial):
     assert called == [x.dtype]
 
 
-def test_existing_buffers_are_not_reinitialised(gc_module, monkeypatch):
+@pytest.mark.parametrize("cpu_buffers", [[torch.empty(0)], []], ids = ["populated", "every-device-keeps"])
+def test_existing_buffers_are_not_reinitialised(gc_module, monkeypatch, cpu_buffers):
+    """An initialized pool whose CPU_BUFFERS is empty (every device keeps its inputs) is initialized too."""
+    monkeypatch.setattr(gc_module, "CPU_BUFFERS", cpu_buffers, raising = False)
     def boom(dtype = None):
         raise AssertionError("must not re-initialise populated buffers")
     monkeypatch.setattr(gc_module, "initialize_unsloth_gradient_checkpointing", boom)
@@ -341,9 +345,7 @@ def test_public_signature_is_unchanged(gc_module):
 
 @pytest.fixture
 def restore_checkpoint_patches(monkeypatch):
-    """Patch rebinds transformers.modeling_utils.checkpoint and sets UNSLOTH_PATCHED; restoring only torch's checkpoint
-    left transformers on the offloaded shim for the whole worker, which made test_gemma4_unified_forced_float32's
-    backward die allocating pinned host memory on CPU runners."""
+    """Restores transformers' checkpoint too; a leftover shim broke test_gemma4_unified_forced_float32."""
     import transformers.modeling_utils
 
     monkeypatch.setattr(torch.utils.checkpoint, "checkpoint", torch.utils.checkpoint.checkpoint)

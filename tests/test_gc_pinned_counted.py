@@ -2,8 +2,7 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""torch 2.13+ host allocator settings: the pinned cap reads the allocator's own count. CPU only, with a
-small model of torch 2.14's CachingHostAllocator standing in for host_memory_stats / pinned allocs."""
+"""Pinned cap reads the allocator's own count; CPU only, models torch 2.14's host allocator."""
 import weakref
 
 import pytest
@@ -231,8 +230,7 @@ def test_unset_settings_keep_the_simulated_path(monkeypatch, gc_module, allocato
 
 @pytest.mark.parametrize("settings", ["pinned_max_round_threshold_mb:1", "pinned_max_cached_size_mb:1"])
 def test_foreign_pin_between_reservations_counts_against_the_cap(gc_module, allocator, settings):
-    # Codex 4405981969: cap 10 MiB, reserve 3, another user pins 6 (training_utils.py's input_ids /
-    # labels, a pin_memory DataLoader), reserve 3. 12 MiB would really be held.
+    # Codex 4405981969: foreign 6 MiB DataLoader pin still counts against the 10 MiB cap.
     fake = allocator(settings, cap_bytes = 10 * MIB)
     a = pin(gc_module, fake, 3 * MIB)
     assert a and fake.held() == pytest.approx(3 * MIB, abs = 64)
@@ -247,8 +245,7 @@ def test_foreign_pin_between_reservations_counts_against_the_cap(gc_module, allo
 
 @pytest.mark.parametrize("settings", ["pinned_max_round_threshold_mb:1", "pinned_max_cached_size_mb:1"])
 def test_foreign_pin_present_at_the_baseline_and_then_freed_cannot_lift_the_cap(gc_module, allocator, settings):
-    # A user-set cap bounds all pinned memory the allocator holds: a pin_memory DataLoader's 6 MiB counts
-    # while held, and once returned to the OS it frees exactly that much room, never more.
+    # Foreign pins count toward a user cap while held; returning them frees exactly their size.
     fake = allocator(settings, cap_bytes = 10 * MIB)
     foreign = fake.allocate(6 * MIB)
     assert pin(gc_module, fake, 3 * MIB) is not None
@@ -267,3 +264,26 @@ def test_counted_path_reads_the_allocator_on_every_reservation(monkeypatch, gc_m
     blocks = [pin(gc_module, fake, 3 * MIB) for _ in range(3)]
     assert all(blocks) and len(reads) == 3
     assert pin(gc_module, fake, 3 * MIB) is None and len(reads) >= 4
+
+
+def test_unrelated_settings_update_keeps_counting_against_the_cap(monkeypatch, gc_module, allocator):
+    # torch keeps the pinned threshold when a later settings call names other keys; only the reported string changes.
+    fake = allocator("pinned_max_round_threshold_mb:1", cap_bytes = 10 * MIB)
+    foreign = fake.allocate(6 * MIB)
+    assert foreign and pin(gc_module, fake, MIB) is not None
+    monkeypatch.setattr(torch._C, "_accelerator_getAllocatorSettings", lambda: "max_split_size_mb:128", raising = False)
+    assert pin(gc_module, fake, 4 * MIB) is None
+    assert fake.held() <= 10 * MIB
+
+
+@pytest.mark.parametrize("env", [
+    {"PYTORCH_ALLOC_CONF": "pinned_max_round_threshold_mb:1"},
+    # torch parses the legacy variable first, so a unified one unsloth_zoo adds later does not hide it.
+    {"PYTORCH_CUDA_ALLOC_CONF": "pinned_max_round_threshold_mb:1", "PYTORCH_ALLOC_CONF": "expandable_segments:True"},
+])
+def test_settings_replaced_before_the_first_read_still_see_the_environment(monkeypatch, gc_module, allocator, env):
+    allocator("max_split_size_mb:128", cap_bytes = 10 * MIB)
+    for var in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
+        monkeypatch.delenv(var, raising = False)
+    for var, value in env.items(): monkeypatch.setenv(var, value)
+    assert gc_module._host_alloc_policy() == (MIB, float("inf"))

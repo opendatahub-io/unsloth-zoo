@@ -47,6 +47,15 @@ E4M3 = torch.float8_e4m3fn
 patch_fp8_dequantize_weights_without_container()
 
 
+@pytest.fixture(autouse = True)
+def _stock_fp8_dequantize_convert(monkeypatch):
+    # Unsloth's import_fixes wraps Fp8Dequantize.convert process-wide; these tests need the stock
+    # one.
+    stock = inspect.unwrap(Fp8Dequantize.convert)
+    if stock is not Fp8Dequantize.convert:
+        monkeypatch.setattr(Fp8Dequantize, "convert", stock)
+
+
 def _block_quantize(weight, block):
     rows, cols = weight.shape[-2:]
     br, bc = block

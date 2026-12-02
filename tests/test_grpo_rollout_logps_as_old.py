@@ -14,9 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Rollout logprobs as pi_old (UNSLOTH_GRPO_ROLLOUT_LOGPROBS_AS_OLD=1) vs float64 oracles of verl bypass ppo_clip with
-no IS weight, dual clip c=3.0 (unsloth sets TRL delta to c=3.0 when unset); bypass mismatch metrics are verl's k1, k3
-and ESS with the current logp in place of old."""
+"""Rollout logps as pi_old (UNSLOTH_GRPO_ROLLOUT_LOGPROBS_AS_OLD=1) vs float64 verl bypass ppo_clip,
+no IS weight, dual clip c=3.0 (TRL delta when unset); k1, k3, ESS use current logp as old."""
 
 import collections
 import types
@@ -247,7 +246,7 @@ class _Model(torch.nn.Module):
 
 
 def _drive(monkeypatch, as_old, old_logps = None, use_vllm = True, correction = True, coef_1 = None, metrics_on = True,
-           unscored = None, entropy_coef = 0.0):
+           unscored = None, entropy_coef = 0.0, mask_threshold = None):
     monkeypatch.setenv("UNSLOTH_GRPO_SEQ_PACKING", "0")
     monkeypatch.setenv("UNSLOTH_GRPO_PREFIX_GROUPER", "0")
     monkeypatch.setenv("UNSLOTH_RETURN_HIDDEN_STATES", "0")
@@ -271,7 +270,7 @@ def _drive(monkeypatch, as_old, old_logps = None, use_vllm = True, correction = 
     metrics = {"train": collections.defaultdict(list), "eval": collections.defaultdict(list)}
     trainer = types.SimpleNamespace(
         args = types.SimpleNamespace(
-            unsloth_grpo_mini_batch = 1, unsloth_logit_chunk_multiplier = 1, off_policy_mask_threshold = None,
+            unsloth_grpo_mini_batch = 1, unsloth_logit_chunk_multiplier = 1, off_policy_mask_threshold = mask_threshold,
             vllm_importance_sampling_mode = "token_truncate",
         ),
         processing_class = types.SimpleNamespace(pad_token_id = 0),
@@ -321,9 +320,16 @@ def test_accumulated_loss_without_the_marker_is_unchanged(monkeypatch):
     assert seen["old"] is None and seen["sampling"] is None
 
 
+def test_correction_flag_without_vllm_drops_the_sampling_logps(monkeypatch):
+    # TRL defaults vllm_importance_sampling_correction to True with use_vllm False (e.g. a custom rollout_func).
+    seen, _, _, _ = _drive(monkeypatch, False, use_vllm = False, correction = True)
+    assert seen["sampling"] is None
+    seen, sampling, _, _ = _drive(monkeypatch, False, use_vllm = False, correction = True, mask_threshold = 0.5)
+    torch.testing.assert_close(seen["sampling"], rr.align_logprobs_with_mask(sampling, seen["mask"]))
+
+
 def test_accumulated_loss_reports_the_clipped_ratio(monkeypatch):
-    # r and its ESS are the loss ratio coef_1 (verl SAFETY_BOUND-clamped), but |log r| and the k1/k3 metrics use raw new
-    # - rollout, so gaps past the [-20, 20] loss clamp are not under-reported.
+    # ESS uses clamped coef_1; |log r| and k1/k3 use raw new - rollout, so gaps aren't hidden.
     values = torch.tensor([1.5, 0.5, 1.0, 2.0, 1.0, 0.25, 1.1, 7.0, 9.0, 3.0, 0.1, 4.0, 2.5, 1.25, 0.75])
 
     def coef_of(mask):
@@ -375,7 +381,6 @@ def test_unscored_rollout_tokens_get_ratio_one(monkeypatch):
     keep = mask.bool() & ~hole
     torch.testing.assert_close(old[keep], rr.align_logprobs_with_mask(sampling, mask)[keep])
     assert seen["kwargs"]["rollout_logps_as_old"] is True
-    # The hole is left out of the sums; the scored tokens report their raw new - rollout gap.
     lr = (new.double() - old.double())[keep]
     assert metrics["train"]["sampling/rollout_kl_k3/mean"] == [pytest.approx((lr.exp() - 1 - lr).mean().item(), rel = 1e-6)]
     assert metrics["train"]["sampling/rollout_kl_k1/mean"] == [pytest.approx((-lr).mean().item(), rel = 1e-6)]
@@ -406,8 +411,7 @@ def _capture_entropy_weights(monkeypatch):
             return (entropies.to(torch.float32) * weights).sum()
 
     monkeypatch.setattr(rr, "UnslothGRPOEntropyBonus", _Bonus)
-    # Pins trl_version to 1.10.0: the expected weights are TRL >= 1.10's; TRL < 1.10 takes a legacy dapo branch that
-    # needs num_items_in_batch, which this fake trainer does not pass.
+    # Pins trl_version 1.10.0: older TRL needs num_items_in_batch; this fake trainer lacks it.
     weights_fn = rr.grpo_entropy_bonus_weights
     monkeypatch.setattr(
         rr, "grpo_entropy_bonus_weights",

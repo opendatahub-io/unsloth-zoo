@@ -6,9 +6,8 @@
 # the Free Software Foundation, either version 3 of the License, or
 # (at your option) any later version.
 
-"""Import-smoke suite for unsloth_zoo.temporary_patches: every submodule and the __init__ star-import chain must import;
-common.torch_compile_options must stay a dict (rl_replacements imports it at module top); runs GPU-free under
-tests/conftest.py."""
+"""Import smoke for unsloth_zoo.temporary_patches: submodules and the __init__ chain must import
+GPU-free; common.torch_compile_options must stay a dict (rl_replacements imports it at top)."""
 
 from __future__ import annotations
 
@@ -17,14 +16,12 @@ import os
 
 import pytest
 
-# pytest.importorskip('torch') because every temporary_patches submodule imports torch; without torch this is a
-# precondition failure, not a finding (macOS staging: pyproject has no torch on darwin/arm64).
+# Without torch this is a precondition failure, not a finding: every submodule imports torch.
 pytest.importorskip("torch")
 
 
-# Strip the GPU-init switch _GPU_INIT_GATE (UNSLOTH_ZOO_DISABLE_GPU_INIT) from child envs: when set, __init__.py:179
-# skips device detection (DEVICE_TYPE cpu, device_memory 0); hf_xet_fallback sets it on the parent around a download
-# spawn.
+# _GPU_INIT_GATE (UNSLOTH_ZOO_DISABLE_GPU_INIT) is stripped from child envs: when set,
+# __init__.py:179 skips device detection; hf_xet_fallback sets it on the parent around a download.
 _GPU_INIT_GATE = "UNSLOTH_ZOO_DISABLE_GPU_INIT"
 
 
@@ -48,6 +45,7 @@ TEMPORARY_PATCHES_SUBMODULES = [
     "unsloth_zoo.temporary_patches.datasets_folder_metadata",
     "unsloth_zoo.temporary_patches.deepseek_v3_moe",
     "unsloth_zoo.temporary_patches.deepseek_v4",
+    "unsloth_zoo.temporary_patches.deepseek_v41",
     "unsloth_zoo.temporary_patches.deepseek_v4_sparse_flex",
     "unsloth_zoo.temporary_patches.ernie4_5_moe",
     "unsloth_zoo.temporary_patches.fla_vendor",
@@ -64,15 +62,20 @@ TEMPORARY_PATCHES_SUBMODULES = [
     "unsloth_zoo.temporary_patches.glm4_moe",
     "unsloth_zoo.temporary_patches.gpt_oss",
     "unsloth_zoo.temporary_patches.gpt_oss_routed",
+    "unsloth_zoo.temporary_patches.gpt_oss_fused_glue",
     "unsloth_zoo.temporary_patches.gpt_oss_grouped_qlora",
     "unsloth_zoo.temporary_patches.granitemoehybrid",
     "unsloth_zoo.temporary_patches.hub_kernel_export_check",
     "unsloth_zoo.temporary_patches.inductor_stride_guard",
+    "unsloth_zoo.temporary_patches.inductor_nonowning_inplace",
     "unsloth_zoo.temporary_patches.inkling",
+    "unsloth_zoo.temporary_patches.inkling2",
+    "unsloth_zoo.temporary_patches.hybrid_sliding_masks",
     "unsloth_zoo.temporary_patches.lfm2_moe",
     "unsloth_zoo.temporary_patches.llama4_moe",
     "unsloth_zoo.temporary_patches.ministral",
     "unsloth_zoo.temporary_patches.amd_aiter",
+    "unsloth_zoo.temporary_patches.fp8_partial_block_dequant",
     "unsloth_zoo.temporary_patches.fp8_uncontained_weights",
     "unsloth_zoo.temporary_patches.mhc_sinkhorn",
     "unsloth_zoo.temporary_patches.misc",
@@ -80,6 +83,7 @@ TEMPORARY_PATCHES_SUBMODULES = [
     "unsloth_zoo.temporary_patches.mixtral_moe",
     "unsloth_zoo.temporary_patches.moe_experts_interface",
     "unsloth_zoo.temporary_patches.moe_fused_swiglu",
+    "unsloth_zoo.temporary_patches.moe_expert_cache",
     "unsloth_zoo.temporary_patches.moe_grouped_fp16",
     "unsloth_zoo.temporary_patches.moe_grouped_modulelist",
     "unsloth_zoo.temporary_patches.moe_lora_factor_swap",
@@ -89,11 +93,14 @@ TEMPORARY_PATCHES_SUBMODULES = [
     "unsloth_zoo.temporary_patches.moe_routed",
     "unsloth_zoo.temporary_patches.moe_router_triton",
     "unsloth_zoo.temporary_patches.moe_routing_triton",
+    "unsloth_zoo.temporary_patches.moe_fp8_grouped",
     "unsloth_zoo.temporary_patches.moe_utils",
     "unsloth_zoo.temporary_patches.moe_utils_bnb4bit",
     "unsloth_zoo.temporary_patches.moe_utils_fp8",
     "unsloth_zoo.temporary_patches.moe_utils_sonic",
     "unsloth_zoo.temporary_patches.mxfp4",
+    "unsloth_zoo.temporary_patches.moe_gc_keep_base",
+    "unsloth_zoo.temporary_patches.moe_lora_fold",
     "unsloth_zoo.temporary_patches.pixtral",
     "unsloth_zoo.temporary_patches.qwen3_5_moe",
     "unsloth_zoo.temporary_patches.qwen3_moe",
@@ -185,8 +192,7 @@ def test_gpt_oss_imports_without_visible_gpus():
 
 
 def test_xet_submodule_import_does_not_query_free_device_memory():
-    """Importing the xet download submodule must not call mem_get_info, which creates an accelerator context; device
-    properties give the total capacity gpt_oss needs."""
+    """Xet submodule import must not call mem_get_info, which creates an accelerator context."""
     import subprocess
     import sys
 

@@ -78,39 +78,9 @@ def _own_torch_nn_forwards():
 
 @pytest.fixture(autouse = True)
 def _restore_torch_nn_forwards():
-    """Put ``torch.nn``'s own forwards back after the dtype loop rewrites them.
-
-    ``unsloth_compile_transformers`` patches ``torch.nn.<Module>.forward`` in
-    place, on the real ``torch.nn``, and nothing here undoes it. The wrappers
-    then outlive the test and every later test in the process sees a torch.nn
-    that is already patched.
-
-    That is not theoretical: it fails
-    ``test_compiled_cache_collective.py::test_repeated_dtype_patching_does_not_stack_the_source_rewrite``,
-    which opens by capturing ``pristine = torch.nn.Conv2d.forward`` and then
-    asserts the installed marker carries torch's own forward. Run after this
-    module in one process, what it captures is already a
-    ``_dtype_safe_forward.<locals>.forward``, so the assertion compares a
-    wrapper against the genuine original and fails on a contract that holds.
-    The two files are in different jobs today, `Core drift` and
-    `Repo tests (CPU)`, so CI does not currently put them in one process. That
-    is a scheduling accident and not a property worth relying on.
-
-    Two directions, because the loop patches by assignment and assignment does
-    not care whether the class had a forward of its own.
-
-    A class that owned one gets it put back by identity rather than deleted:
-    several of these legitimately define their own, and deleting would expose
-    an inherited one instead.
-
-    A class that owned none has to have the attribute deleted, not restored,
-    and this is the half worth stating. ``BatchNorm1d``, ``BatchNorm2d`` and
-    ``BatchNorm3d`` inherit ``forward`` from ``_BatchNorm``, so they are absent
-    from the snapshot; the loop then gives each one a real attribute it never
-    had. Restoring only the recorded names leaves those three rewritten, which
-    is exactly what an audit of what survives teardown found still leaking
-    after the first version of this fixture.
-    """
+    """Restore torch.nn forwards that unsloth_compile_transformers patches in place: classes with no
+    own forward are deleted, not restored (BatchNorm1d-3d inherit it); otherwise
+    test_compiled_cache_collective.py fails when run after this module in one process."""
     before = _own_torch_nn_forwards()
     try:
         yield
@@ -285,6 +255,54 @@ def test_higher_precision_sqrt_mean_full_module(gemma3_full_source):
     _assert_parseable(out, "higher_precision_sqrt_mean(gemma3)")
 
 
+@pytest.mark.parametrize(
+    "sqrt_line",
+    [
+        "torch.sqrt(torch.maximum(new_magnitude, epsilon_tensor.to(target_magnitude.device)))",
+        "torch.sqrt(new_magnitude)",
+    ],
+)
+def test_higher_precision_sqrt_mean_two_line_sqrt_runs_in_float32(sqrt_line):
+    """The back-cast goes after torch.sqrt: a float16 mean-square of 90000 must not become inf before the sqrt."""
+    torch = pytest.importorskip("torch")
+    src = (
+        "def renorm(current_hidden_state, target_magnitude, epsilon_tensor):\n"
+        "    new_magnitude = torch.mean(current_hidden_state**2, dim=-1, keepdim=True)\n"
+        f"    new_magnitude = {sqrt_line}\n"
+        "    return current_hidden_state * target_magnitude / new_magnitude\n"
+    )
+    out = compiler.higher_precision_sqrt_mean(src)
+    namespace = {"torch": torch}
+    exec(out, namespace)
+    hidden = torch.full((1, 8), 300.0, dtype = torch.float16)
+    target = torch.full((1, 1), 100.0, dtype = torch.float16)
+    result = namespace["renorm"](hidden, target, torch.tensor(1e-5))
+    assert result.dtype == torch.float16
+    assert result.tolist() == [[100.0] * 8]
+
+
+def test_higher_precision_sqrt_mean_gemma3n_altup_renorm_float16():
+    """Gemma3n altup shape: X * target_magnitude (1000 * 6000) overflows float16, so the rescale must run in float32."""
+    torch = pytest.importorskip("torch")
+    src = (
+        "def renorm(current_hidden_state, target_magnitude, epsilon_tensor):\n"
+        "    new_magnitude = torch.mean(current_hidden_state**2, dim=-1, keepdim=True)\n"
+        "    new_magnitude = torch.sqrt(torch.maximum(new_magnitude, epsilon_tensor.to(target_magnitude.device)))\n"
+        "    current_hidden_state = current_hidden_state * target_magnitude / new_magnitude\n"
+        "    return current_hidden_state\n"
+    )
+    out = compiler.higher_precision_sqrt_mean(src)
+    namespace = {"torch": torch}
+    exec(out, namespace)
+    hidden = torch.full((1, 8), 1000.0, dtype = torch.float16)
+    target = torch.full((1, 1), 6000.0, dtype = torch.float16)
+    result = namespace["renorm"](hidden, target, torch.tensor(1e-5))
+    assert result.dtype == torch.float16
+    assert result.tolist() == [[6000.0] * 8]
+    compiled = torch.compile(namespace["renorm"], fullgraph = True, backend = "eager")
+    assert compiled(hidden, target, torch.tensor(1e-5)).tolist() == [[6000.0] * 8]
+
+
 def test_fix_rotary_embedding_dtype_passthrough(gemma3_full_source):
     """Without UNSLOTH_FORCE_CUSTOM_DTYPE the rewriter is a no-op, so the source must come back unchanged."""
     out = compiler.fix_rotary_embedding_dtype(gemma3_full_source)
@@ -325,8 +343,7 @@ def test_fixup_fused_lm_head_full_module(gemma3_full_source):
 
 
 def test_fixup_fused_lm_head_walrus_dropped():
-    """Pins the gemma3n walrus rewrite in unsloth_zoo/compiler.py: the final_logit_softcapping := binding becomes a
-    plain `.final_logit_softcapping is not None` check."""
+    """Pins gemma3n walrus: `final_logit_softcapping :=` becomes plain `is not None` check."""
     src = (
         "def forward(self):\n"
         "    if (final_logit_softcapping := self.config.get_text_config().final_logit_softcapping) is not None:\n"

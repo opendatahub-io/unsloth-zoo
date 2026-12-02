@@ -226,6 +226,7 @@ def _gate_env(monkeypatch, lora_patched = True):
     monkeypatch.delenv("UNSLOTH_MXFP4_KEEP_PACKED", raising = False)
     monkeypatch.delenv("UNSLOTH_ENABLE_FULL_FINETUNING", raising = False)
     monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch, "__version__", str(torch.__version__).split("+")[0] + ("+rocm7.13.0" if None else "+cu130"))
 
 
 def test_keep_packed_switch(monkeypatch):
@@ -249,6 +250,7 @@ def test_keep_packed_switch(monkeypatch):
     monkeypatch.setattr(mx, "mxfp4_kernel_available", lambda *a, **k: False)
     assert mx.keep_mxfp4_experts_packed() is True
     monkeypatch.setattr(torch.version, "hip", "6.4")
+    monkeypatch.setattr(torch, "__version__", str(torch.__version__).split("+")[0] + ("+rocm7.13.0" if "6.4" else "+cu130"))
     assert mx.keep_mxfp4_experts_packed() is True
     monkeypatch.setenv("UNSLOTH_MXFP4_KEEP_PACKED", "0")
     assert mx.keep_mxfp4_experts_packed() is False
@@ -262,7 +264,11 @@ def test_dequantize_convertops_keeps_or_dequantizes(monkeypatch):
     mx.patch_convert_moe_packed_tensors()
     blocks, scales = _random_mxfp4(2, 64, 96, device = "cuda" if torch.cuda.is_available() else "cpu")
     params = tuple(__import__("inspect").signature(mxfp4.dequantize_convertops).parameters)
-    extra = ("cpu",) if params == ("blocks", "scales", "target_device") else ()
+    # 5.0.0 passes the target device; 5.23 passes the dtype of the parameter the experts load into.
+    extra = {
+        ("blocks", "scales", "target_device"): ("cpu",),
+        ("blocks", "scales", "dtype"): (torch.bfloat16,),
+    }.get(params, ())
     monkeypatch.setattr(mx, "keep_mxfp4_experts_packed", lambda: False)
     dense = mxfp4.dequantize_convertops(blocks, scales, *extra)
     assert not isinstance(dense, Mxfp4ExpertParam) and dense.dtype == torch.bfloat16
@@ -553,6 +559,35 @@ def test_full_save_of_a_loaded_model_writes_experts_under_their_own_names(tmp_pa
     assert "quantization_config" not in open(os.path.join(tmp_path, "config.json")).read()
     assert model._weight_conversions is conversions
     assert experts.gate_up_proj is packed[0] and experts.down_proj is packed[1]
+
+
+@pytest.mark.skipif(not TRANSFORMERS_5, reason = "weight conversions are transformers 5")
+def test_full_save_after_merge_writes_dense_experts_under_their_own_names(tmp_path):
+    """merge_and_unload() leaves dense experts but keeps the load's Mxfp4Dequantize converters; 5.22+ then
+    reversed them and wrote the dense bf16 stacks as "gate_up_proj_blocks" with no scales."""
+    safetensors = pytest.importorskip("safetensors.torch")
+    from transformers.core_model_loading import WeightConverter
+    from transformers.integrations.mxfp4 import Mxfp4Dequantize
+    mx.patch_save_pretrained_mxfp4()
+    model, experts = _tiny_gpt_oss("cpu")
+    dense = {}
+    for name in ("gate_up_proj", "down_proj"):
+        dense[name] = getattr(experts, name).dequantize()
+        setattr(experts, name, nn.Parameter(dense[name].clone(), requires_grad = False))   # what the merge installs
+    conversions = [
+        WeightConverter(
+            source_patterns = [f"{proj}_blocks", f"{proj}_scales"], target_patterns = rf"{proj}$",
+            operations = [Mxfp4Dequantize(None)],
+        )
+        for proj in ("down_proj", "gate_up_proj")
+    ]
+    model._weight_conversions = conversions
+    model.save_pretrained(tmp_path)
+    saved = safetensors.load_file(os.path.join(tmp_path, "model.safetensors"))
+    assert not any(key.endswith(("_blocks", "_scales", "$")) for key in saved), sorted(saved)
+    for name in dense:
+        assert torch.equal(saved[f"model.layers.0.mlp.experts.{name}"], dense[name])
+    assert model._weight_conversions is conversions
 
 
 def test_adapter_save_never_dequantizes(tmp_path, monkeypatch):

@@ -14,10 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""GLM-5.3-Flash (glm5_next) pooled DSA: exact skip, chunked indexer, opt-in flex BlockMask.
-
-Flex reads the patched indexer's fixed layout (index_topk pool slots, -1 padded, then the tail), so it
-engages only on patched indices. Opt-in (UNSLOTH_SPARSE_ATTN_FLEX_GLM5_NEXT=1): ~5x slower than dense on A100."""
+"""Opt-in flex BlockMask for GLM-5.3-Flash (UNSLOTH_SPARSE_ATTN_FLEX_GLM5_NEXT=1), engages only on
+patched indexer layout; ~5x slower than dense on A100"""
 
 __all__ = ["patch_glm5_next_sparse"]
 
@@ -441,8 +439,9 @@ def unsloth_glm5_next_attention_forward(self, hidden_states, attention_mask, pas
 
 
 def _source(function):
+    from .sparse_attention import cache_spelling
     try:
-        return inspect.getsource(inspect.unwrap(function))
+        return cache_spelling(inspect.getsource(inspect.unwrap(function)))
     except Exception:
         return ""
 
@@ -493,14 +492,16 @@ def patch_glm5_next_sparse():
         unsloth_glm5_next_indexer_forward = unsloth_glm5_next_indexer_forward,
     )
 
-    def forward(self, hidden_states, attention_mask, past_key_values = None, prev_topk_indices = None, **kwargs):
+    def forward(self, hidden_states, attention_mask, past_key_values = None, prev_topk_indices = None, cache = None, **kwargs):
         return unsloth_glm5_next_attention_forward(
-            self, hidden_states, attention_mask, past_key_values, prev_topk_indices, **kwargs
+            self, hidden_states, attention_mask, past_key_values if cache is None else cache, prev_topk_indices, **kwargs
         )
 
-    def indexer_forward(self, hidden_states, q_resid, attention_mask, past_key_values):
+    def indexer_forward(self, hidden_states, q_resid, attention_mask, past_key_values = None, cache = None):
         with torch.no_grad():
-            return unsloth_glm5_next_indexer_forward(self, hidden_states, q_resid, attention_mask, past_key_values)
+            return unsloth_glm5_next_indexer_forward(
+                self, hidden_states, q_resid, attention_mask, past_key_values if cache is None else cache,
+            )
 
     forward._unsloth_sparse_flex = True
     indexer_forward._unsloth_sparse_flex = True
