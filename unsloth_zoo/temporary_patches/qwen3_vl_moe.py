@@ -37,6 +37,8 @@ from .utils import (
     logger,
     Cache,
     process_return,
+    cache_kwarg_name,
+    output_cache,
 )
 try:
     from .moe_router_triton import fused_route_or_none as _fused_route_or_none
@@ -51,6 +53,7 @@ from .moe_utils import (
     forward_native_moe_loop,
     select_moe_backend,
     patch_param_wrapper_for_moe,
+    _unsloth_importing,
 )
 from .qwen3_moe import _make_qwen_moe_lora_extractor
 
@@ -71,10 +74,7 @@ def _bnb4bit_experts_forward_or_none(self, hidden_states, top_k_index, top_k_wei
 
 
 def _native_experts_in_linear_layout(experts_class):
-    """True when transformers' own Qwen3VLMoeTextExperts builds gate_up_proj as (E, 2I, H) (F.linear layout,
-    transformers 5.x), which Unsloth re-lays out to (E, H, 2I) so PEFT factors the stacks over swapped dims;
-    False when transformers already builds (E, H, 2I) (4.x): vanilla PEFT then factors them as Unsloth does and
-    the saved factors must stay as trained. Unknown (the probe raised) keeps the swap."""
+    """5.x (E, 2I, H) re-laid to (E, H, 2I); 4.x keeps saved factors as trained; unknown keeps the swap."""
     # This Unsloth Zoo code section is licensed under AGPL3
     try:
         from transformers.models.qwen3_vl_moe.configuration_qwen3_vl_moe import Qwen3VLMoeTextConfig
@@ -88,6 +88,48 @@ def _native_experts_in_linear_layout(experts_class):
     except Exception:
         return True
     return shape != (2, 3, 10)
+
+
+def _patch_qwen3_vl_moe_model_router_logits():
+    """On transformers 4.57.x Qwen3VLMoeModel.forward returns only last_hidden_state / past_key_values /
+    rope_deltas and relies on its own @check_model_inputs to attach router_logits. The Unsloth compiler
+    strips that decorator from the classes it rewrites, so output_router_logits=True then fails with
+    "'Qwen3VLMoeModelOutputWithPast' object has no attribute 'router_logits'". The language model keeps
+    its decorator and records them, so forward its router_logits when the wrapper output lacks them.
+    No-op on transformers 5.x (the language model output is returned as is) and on uncompiled 4.57.x."""
+    # This Unsloth Zoo code section is licensed under AGPL3
+    try:
+        from transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe import Qwen3VLMoeModel
+    except Exception:
+        return
+    original_forward = Qwen3VLMoeModel.forward
+    if getattr(original_forward, "_unsloth_router_logits_wrapper", False):
+        return
+
+    def forward(self, *args, **kwargs):
+        language_model = getattr(self, "language_model", None)
+        text_config = getattr(getattr(self, "config", None), "text_config", None)
+        wants = kwargs.get("output_router_logits", None)
+        if wants is None:
+            wants = getattr(text_config, "output_router_logits", False)
+        if not wants or language_model is None:
+            return original_forward(self, *args, **kwargs)
+        captured = []
+        handle = language_model.register_forward_hook(lambda module, inputs, output: captured.append(output))
+        try:
+            outputs = original_forward(self, *args, **kwargs)
+        finally:
+            handle.remove()
+        router_logits = getattr(captured[-1], "router_logits", None) if captured else None
+        if router_logits is not None and isinstance(outputs, dict) and getattr(outputs, "router_logits", None) is None:
+            outputs["router_logits"] = router_logits
+        return outputs
+
+    forward.__qualname__ = original_forward.__qualname__
+    forward.__doc__ = original_forward.__doc__
+    forward.__wrapped__ = original_forward
+    forward._unsloth_router_logits_wrapper = True
+    Qwen3VLMoeModel.forward = forward
 
 
 def patch_qwen3_vl_moe():
@@ -283,76 +325,90 @@ def patch_qwen3_vl_moe():
         # vanilla's when the storage above differs from transformers' own layout.
 
 
-        backend = select_moe_backend()
+        def _experts_forward_for(backend):
+            forward_sonic_moe = None
+            if backend == "sonic_moe":
+                try:
+                    from .moe_utils_sonic import forward_sonic_moe
+                except ImportError:
+                    backend = "grouped_mm"
 
-        forward_sonic_moe = None
-        if backend == "sonic_moe":
-            try:
-                from .moe_utils_sonic import forward_sonic_moe
-            except ImportError:
-                backend = "grouped_mm"
+            if backend == "sonic_moe":
 
-        if backend == "sonic_moe":
+                def forward(
+                    self,
+                    hidden_states: torch.Tensor,
+                    top_k_index: torch.Tensor,
+                    top_k_weights: torch.Tensor,
+                ) -> torch.Tensor:
+                    """sonic-moe forward; falls back to grouped_mm where sonic does not support the weights."""
+                    output = _bnb4bit_experts_forward_or_none(self, hidden_states, top_k_index, top_k_weights)
+                    if output is not None:
+                        return output
+                    return forward_sonic_moe(
+                        self, hidden_states, top_k_index, top_k_weights
+                    )
 
-            def forward(
-                self,
-                hidden_states: torch.Tensor,
-                top_k_index: torch.Tensor,
-                top_k_weights: torch.Tensor,
-            ) -> torch.Tensor:
-                """sonic-moe forward; falls back to grouped_mm where sonic does not support the weights."""
-                output = _bnb4bit_experts_forward_or_none(self, hidden_states, top_k_index, top_k_weights)
-                if output is not None:
-                    return output
-                return forward_sonic_moe(
-                    self, hidden_states, top_k_index, top_k_weights
-                )
+            elif backend == "grouped_mm":
 
-        elif backend == "grouped_mm":
+                def forward(
+                    self,
+                    hidden_states: torch.Tensor,
+                    top_k_index: torch.Tensor,
+                    top_k_weights: torch.Tensor,
+                ) -> torch.Tensor:
+                    """Native PyTorch grouped-GEMM MoE forward (torch._grouped_mm, no Triton)."""
+                    return forward_native_grouped_mm(
+                        self, hidden_states, top_k_index, top_k_weights
+                    )
 
-            def forward(
-                self,
-                hidden_states: torch.Tensor,
-                top_k_index: torch.Tensor,
-                top_k_weights: torch.Tensor,
-            ) -> torch.Tensor:
-                """Native PyTorch grouped-GEMM MoE forward (torch._grouped_mm, no Triton)."""
-                return forward_native_grouped_mm(
-                    self, hidden_states, top_k_index, top_k_weights
-                )
+            elif backend == "unsloth_triton":
 
-        elif backend == "unsloth_triton":
+                def forward(
+                    self,
+                    hidden_states: torch.Tensor,
+                    top_k_index: torch.Tensor,
+                    top_k_weights: torch.Tensor,
+                ) -> torch.Tensor:
+                    """Grouped-GEMM MoE forward via Triton kernels (fused permutation, cached configs)."""
+                    output = _bnb4bit_experts_forward_or_none(self, hidden_states, top_k_index, top_k_weights)
+                    if output is not None:
+                        return output
+                    return forward_triton_grouped_gemm(
+                        self, hidden_states, top_k_index, top_k_weights
+                    )
 
-            def forward(
-                self,
-                hidden_states: torch.Tensor,
-                top_k_index: torch.Tensor,
-                top_k_weights: torch.Tensor,
-            ) -> torch.Tensor:
-                """Grouped-GEMM MoE forward via Triton kernels (fused permutation, cached configs)."""
-                output = _bnb4bit_experts_forward_or_none(self, hidden_states, top_k_index, top_k_weights)
-                if output is not None:
-                    return output
-                return forward_triton_grouped_gemm(
-                    self, hidden_states, top_k_index, top_k_weights
-                )
+            else:
+                # Fallback
+                @torch.compiler.disable
+                def forward(
+                    self,
+                    hidden_states: torch.Tensor,
+                    top_k_index: torch.Tensor,
+                    top_k_weights: torch.Tensor,
+                ) -> torch.Tensor:
+                    # Same loop fallback logic as Qwen3MoeExperts
+                    output = _bnb4bit_experts_forward_or_none(self, hidden_states, top_k_index, top_k_weights)
+                    if output is not None:
+                        return output
+                    return forward_native_moe_loop(
+                        self, hidden_states, top_k_index, top_k_weights
+                    )
+            return forward
 
+        if _unsloth_importing():
+            # A worker that picks its card after `import unsloth` would probe (and open a context on) GPU 0 here: resolve
+            # on first use instead. The patch runs again at model load, which installs the resolved forward.
+            _resolved = {}
+
+            def forward(self, hidden_states, top_k_index, top_k_weights):
+                backend = select_moe_backend()
+                experts_forward = _resolved.get(backend)
+                if experts_forward is None:
+                    experts_forward = _resolved[backend] = _experts_forward_for(backend)
+                return experts_forward(self, hidden_states, top_k_index, top_k_weights)
         else:
-            # Fallback
-            @torch.compiler.disable
-            def forward(
-                self,
-                hidden_states: torch.Tensor,
-                top_k_index: torch.Tensor,
-                top_k_weights: torch.Tensor,
-            ) -> torch.Tensor:
-                # Same loop fallback logic as Qwen3MoeExperts
-                output = _bnb4bit_experts_forward_or_none(self, hidden_states, top_k_index, top_k_weights)
-                if output is not None:
-                    return output
-                return forward_native_moe_loop(
-                    self, hidden_states, top_k_index, top_k_weights
-                )
+            forward = _experts_forward_for(select_moe_backend())
 
         # SparseMoeBlock forward not compiled due to dynamic routing
         @torch.compiler.disable
@@ -372,11 +428,14 @@ def patch_qwen3_vl_moe():
 
             gate_output = self.gate(hidden_states_reshaped)
 
+            router_logits = None
             if isinstance(gate_output, tuple):
                 # v5: (router_logits, router_scores, router_indices)
                 _, routing_weights, selected_experts = gate_output
             else:
-                # Fallback: old-style gate returning just logits
+                # 4.57.x: the gate is an nn.Linear returning logits, and the block must
+                # return (hidden, router_logits): OutputRecorder(index = 1) reads them for
+                # output_router_logits / the aux loss.
                 router_logits = gate_output
                 top_k = getattr(self.gate, "top_k", getattr(self, "top_k", 2))
                 norm_topk_prob = getattr(
@@ -401,9 +460,11 @@ def patch_qwen3_vl_moe():
             )
 
             if hidden_states.dim() == 3:
-                return final_hidden_states.reshape(
+                final_hidden_states = final_hidden_states.reshape(
                     batch_size, sequence_length, hidden_dim
                 )
+            if router_logits is not None:
+                return final_hidden_states, router_logits
             return final_hidden_states
 
     if old_transformers:
@@ -429,6 +490,8 @@ def patch_qwen3_vl_moe():
             force=True,
         )
 
+    _patch_qwen3_vl_moe_model_router_logits()
+
     # Patch Qwen3VLMoeForConditionalGeneration.forward for GRPO: when
     # UNSLOTH_RETURN_HIDDEN_STATES=1, return hidden_states instead of logits.
     try:
@@ -441,6 +504,10 @@ def patch_qwen3_vl_moe():
         # Temporary patches run at init, pre_compile and post_compile: wrap each class once.
         if getattr(_original_causal_lm_forward, "_unsloth_hidden_states_wrapper", False):
             return
+
+        _cache_kwarg = cache_kwarg_name(_original_causal_lm_forward)
+        _output_cache_field = "cache" if "cache" in getattr(Qwen3VLMoeCausalLMOutputWithPast, "__dataclass_fields__", {}) else "past_key_values"
+        _output_has_rope_deltas = "rope_deltas" in getattr(Qwen3VLMoeCausalLMOutputWithPast, "__dataclass_fields__", {})
 
         def _patched_causal_lm_forward(
             self,
@@ -458,6 +525,10 @@ def patch_qwen3_vl_moe():
             logits_to_keep=0,
             **kwargs,
         ):
+            # Fold 5.24's `cache=` from **kwargs, else stock sees both names and warns every call.
+            _cache = kwargs.pop("cache", None)
+            if past_key_values is None:
+                past_key_values = _cache
             RETURN_HIDDEN_STATES = (
                 os.environ.get("UNSLOTH_RETURN_HIDDEN_STATES", "0") == "1"
             )
@@ -469,7 +540,7 @@ def patch_qwen3_vl_moe():
                     input_ids=input_ids,
                     attention_mask=attention_mask,
                     position_ids=position_ids,
-                    past_key_values=past_key_values,
+                    **{_cache_kwarg: past_key_values},
                     inputs_embeds=inputs_embeds,
                     labels=labels,
                     pixel_values=pixel_values,
@@ -490,7 +561,7 @@ def patch_qwen3_vl_moe():
                 video_grid_thw=video_grid_thw,
                 position_ids=position_ids,
                 attention_mask=attention_mask,
-                past_key_values=past_key_values,
+                **{_cache_kwarg: past_key_values},
                 inputs_embeds=inputs_embeds,
                 cache_position=cache_position,
                 **kwargs,
@@ -511,10 +582,10 @@ def patch_qwen3_vl_moe():
                 loss=None,
                 aux_loss=None,
                 logits=logits,
-                past_key_values=outputs.past_key_values,
+                **{_output_cache_field: output_cache(outputs)},
                 hidden_states=outputs.hidden_states,
                 attentions=outputs.attentions,
-                rope_deltas=outputs.rope_deltas,
+                **({"rope_deltas": getattr(outputs, "rope_deltas", None)} if _output_has_rope_deltas else {}),
             )
 
         # Preserve __qualname__ so _unsloth_get_batch_samples can detect this is

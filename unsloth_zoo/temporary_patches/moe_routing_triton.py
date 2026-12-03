@@ -33,6 +33,7 @@ import os
 from typing import Tuple
 
 import torch
+from unsloth_zoo.rocm_build import is_rocm_torch
 
 try:
     import triton
@@ -157,6 +158,14 @@ def _pow2(n):
     return 1 << max(int(n) - 1, 0).bit_length()
 
 
+def _route_scratch(NB, E, device):
+    """hist, rank_base, starts int32 slices of one buffer, offsets rounded up to 4 int32 (16 bytes): an offset
+    following NB (tokens) changed the pointer alignment class and recompiled four kernels per prefill length."""
+    size = (NB * (E + 1) + 3) // 4 * 4
+    scratch = torch.empty(2 * size + E + 1, dtype = torch.int32, device = device)
+    return scratch[:size], scratch[size: 2 * size], scratch[2 * size:]
+
+
 def _as_2d(top_k_index):
     # [T, k] is read through its strides (a transposed / sliced top-k needs no copy).
     if top_k_index.dim() == 2:
@@ -198,9 +207,7 @@ def _launch(top_k_index, num_experts, single_block_max = None, block = None):
             return counts, out, offsets
         BLOCK = _MULTI_BLOCK if block is None else block
         NB = (N + BLOCK - 1) // BLOCK
-        size = NB * (E + 1)
-        scratch = torch.empty(2 * size + E + 1, dtype = torch.int32, device = device)
-        hist, rank_base, starts = scratch[:size], scratch[size: 2 * size], scratch[2 * size:]
+        hist, rank_base, starts = _route_scratch(NB, E, device)
         _route_hist_kernel[(NB,)](
             ids, N, K_COLS, s_row, s_col, E, hist, rank_base,
             BLOCK = BLOCK, NUM_BINS = _pow2(E + 2), num_warps = _WARPS[0], enable_fp_fusion = True,
@@ -230,9 +237,11 @@ def _disable(exc):
     )
 
 
-def _is_capturing():
+def _is_capturing(device):
+    # Capture state is per device: query the operand's card, not the current one.
     try:
-        return torch.cuda.is_current_stream_capturing()
+        with torch.cuda.device(device):
+            return torch.cuda.is_current_stream_capturing()
     except Exception:
         return False
 
@@ -244,7 +253,7 @@ def triton_routing_available(device) -> bool:
         or _KILLED
         or _DISABLED_REASON is not None
         or getattr(device, "type", None) != "cuda"
-        or (torch.version.hip is not None and not _FORCED)
+        or (is_rocm_torch(torch) and not _FORCED)
         or os.environ.get("TRITON_INTERPRET", "0") == "1"
     )
 
@@ -276,7 +285,7 @@ def _routing_impl(top_k_index, num_experts):
         try:
             if key in _VERIFIED:
                 result = _launch(top_k_index, num_experts)
-            elif _is_capturing():
+            elif _is_capturing(top_k_index.device):
                 result = None   # cannot verify inside a capture: record the torch path this time
             else:
                 result, ref = _verified_launch(top_k_index, num_experts, key)
@@ -336,7 +345,7 @@ def moe_routing_sort(top_k_index, num_experts):
         _OP is not None
         and not _KILLED
         and top_k_index.is_cuda
-        and (torch.version.hip is None or _FORCED)
+        and (not is_rocm_torch(torch) or _FORCED)
         and not top_k_index.is_floating_point()
     ):
         if torch.compiler.is_compiling():

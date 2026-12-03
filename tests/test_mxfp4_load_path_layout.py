@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Loader hook must restore GPT-OSS [E, G*B*2, D] after zoo's un-transposed convert: it patches dequantize (4.x) and
-dequantize_convertops (5.0+), since patching only dequantize had left 5.0+ with dims 1 and 2 swapped; subprocess as
-patching is process-wide."""
+"""Loader hook must patch dequantize (4.x) and dequantize_convertops (5.0+) to restore GPT-OSS layout."""
 
 import os
 import subprocess
@@ -44,13 +42,13 @@ _PROBE = textwrap.dedent(
     # required positional argument: 'target_device'" while capturing the golden,
     # i.e. it went red before it could measure the corruption it exists to detect.
     # Mirror Mxfp4Dequantize.convert, which passes the blocks' own device.
-    _N_POS = len([
-        p for p in inspect.signature(m.dequantize_convertops).parameters.values()
-        if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
-    ])
+    # 5.23 declares (blocks, scales, dtype) and passes the dtype of the parameter the experts load into.
+    _PARAMS = tuple(inspect.signature(m.dequantize_convertops).parameters)
 
     def _call(fn, blocks, scales):
-        if _N_POS >= 3:
+        if _PARAMS == ("blocks", "scales", "dtype"):
+            return fn(blocks, scales, torch.bfloat16)
+        if len(_PARAMS) >= 3:
             return fn(blocks, scales, blocks.device)
         return fn(blocks, scales)
 
@@ -92,9 +90,8 @@ def test_mxfp4_load_path_layout_matches_stock_transformers():
     env = dict(os.environ)
     # The subprocess misses conftest's GPU-free harness, and importing unsloth_zoo calls get_device_type() at import time.
     env["UNSLOTH_ALLOW_CPU"] = "1"
-    # UNSLOTH_ZOO_DISABLE_GPU_INIT skips the unsloth requirement (a transient git failure in the core-upstream `|| true`
-    # unsloth install would turn 5.x lanes red); UNSLOTH_IS_PRESENT guards a later check and does not cover it;
-    # UNSLOTH_ALLOW_CPU stops get_device_type() raising on driverless runners.
+    # UNSLOTH_ZOO_DISABLE_GPU_INIT skips unsloth requirement (transient git failure turns 5.x red);
+    # UNSLOTH_IS_PRESENT does not cover it; UNSLOTH_ALLOW_CPU stops get_device_type() raising.
     env["UNSLOTH_ZOO_DISABLE_GPU_INIT"] = "1"
     r = subprocess.run(
         [sys.executable, "-c", _PROBE], capture_output=True, text=True, env=env,

@@ -25,6 +25,7 @@ __all__ = [
     "delete_vllm",
     "save_lora",
     "load_lora",
+    "vllm_rollout_scope",
     "generate_batches",
     "convert_lora_modules",
     "return_lora_modules",
@@ -56,10 +57,19 @@ import itertools
 import threading
 import weakref
 import inspect
+import textwrap
+import types
 from functools import partial
 from .utils import _get_dtype, get_quant_type, Version
 from ._gc_passes import collect_garbage
 from .empty_model import *
+from .vllm_qwen4_exp import (
+    is_qwen4_exp_config,
+    extract_qwen4_exp_layer,
+    extract_qwen4_exp_model,
+    install_qwen4_exp_shared_tensors,
+    patch_vllm_qwen4_exp,
+)
 from .empty_model import (
     FP8_MOE_SHARED_BLOCK,
     _is_gemma4_config,
@@ -72,11 +82,19 @@ from .hf_utils import (
     set_dtype_in_config,
 )
 from .patching_utils import patch_model_and_tokenizer
+from .vllm_deepseek_v41 import (
+    is_deepseek_v41_config,
+    deepseek_v41_fast_inference_refusal,
+    deepseek_v41_engine_args,
+    get_deepseek_v41_vllm_state_dict,
+    convert_deepseek_v41_vllm_to_huggingface,
+)
 from unsloth_zoo.temporary_patches.common import (
     get_torch_compile_options,
     UNSLOTH_ENABLE_LOGGING,
 )
 from .log import logger
+from .private_staging import keep_mode
 from .device_type import DEVICE_TYPE, is_hip, device_is_bf16_supported
 global LORA_REQUEST_ID
 
@@ -95,7 +113,6 @@ def _maybe_set_flashinfer_workspace_base():
 pass
 _maybe_set_flashinfer_workspace_base()
 
-# Ignore logging messages
 import logging
 class HideLoggingMessage(logging.Filter):
     def __init__(self, text): self.text = text
@@ -103,7 +120,6 @@ class HideLoggingMessage(logging.Filter):
 pass
 
 def _return_nothing(*args, **kwargs): return None
-def _return_self(self, *args, **kwargs): return self
 def _return_self_tokenizer(self, *args, **kwargs): return self.tokenizer
 
 def _current_device_index():
@@ -302,9 +318,8 @@ pass
 def _external_launcher_attempt_agreed(failed, error = None):
     """After an engine attempt that got past vLLM's cross-rank memory check, every rank reports.
 
-    All succeeded: returns. All failed: returns, so each takes load_vllm's usual retry or raise
-    (the failures are symmetric, so the retries meet again in the same collective). Some
-    failed: raises on every rank, since the ranks that started their engine cannot redo it
+    All succeeded: returns. All failed: returns, and load_vllm then agrees on retry or raise
+    (_external_launcher_retry_agreed). Some failed: raises on every rank, since the ranks that started their engine cannot redo it
     and a rank retrying alone would wait in that collective for the rest of the group timeout."""
     import torch.distributed as dist
     group = _external_launcher_world_group()
@@ -317,6 +332,28 @@ def _external_launcher_attempt_agreed(failed, error = None):
         "cross-rank memory check, so every rank stops here together: one rank retrying alone "
         "would wait for the others until the process group times out. Lower "
         "gpu_memory_utilization (or free the busier GPUs) and relaunch."
+    )
+    if error is not None:
+        message += f"\nThis rank's error:\n{error}"
+    raise RuntimeError(message)
+pass
+
+def _external_launcher_retry_agreed(retrying, error = None):
+    """After every rank failed past vLLM's cross-rank memory check: each rank reports whether it is
+    about to retry. All retry: returns. Some stop: the ranks that would retry raise too (the
+    stopping ranks keep raising their own error), since a lone retry would wait in vLLM's memory
+    check until the process group times out."""
+    import torch.distributed as dist
+    group = _external_launcher_world_group()
+    world = dist.get_world_size(group)
+    stopping = world - _all_reduce_int(1 if retrying else 0, dist.ReduceOp.SUM, group)
+    if stopping == 0 or not retrying:
+        return
+    message = (
+        f"Unsloth: vLLM failed to start on every torchrun rank, and {stopping} of {world} ranks "
+        "cannot retry, so every rank stops here together: one rank retrying alone would wait for "
+        "the others until the process group times out. Lower gpu_memory_utilization (or free the "
+        "busier GPUs) and relaunch."
     )
     if error is not None:
         message += f"\nThis rank's error:\n{error}"
@@ -344,9 +381,8 @@ def _setup_vllm_external_launcher(engine_args, launch_info):
     rank, local_rank, world_size = launch_info
     local_index = _init_torchrun_process_group(launch_info)
     engine_args["distributed_executor_backend"] = "external_launcher"
-    # vLLM needs a seed with external_launcher; offset it per rank as TRL colocate does (seed = process_index // tp),
-    # since GRPO puts copies of one prompt on several ranks and equal engine seeds would sample identical completions
-    # for them.
+    # vLLM needs a seed with external_launcher; offset per rank as TRL colocate does (seed =
+    # process_index // tp), else GRPO prompt copies on several ranks sample identical completions.
     engine_args["seed"] = int(engine_args.get("seed") or 0) + dist.get_rank()
     if local_index is not None and local_index == local_rank:
         local_index = None
@@ -400,6 +436,8 @@ pass
 
 # Whichever bitsandbytes module is resolved below (when vLLM is installed); defined here because load_vllm reads it outside that branch.
 _vllm_bnb = None
+_vllm_bnb_source = None
+_vllm_bnb_error = None
 
 
 def _resolve_bnb_compute_dtype(kwargs):
@@ -437,7 +475,6 @@ if importlib.util.find_spec("vllm") is not None:
         except ImportError:
             vllm_version = "0.0.0"
 
-    # Patch excessive warning messages
     if not UNSLOTH_ENABLE_LOGGING:
         # Hide the 'only supports adding LoRA' warning: for multimodal models vLLM currently only supports LoRA on the language model.
         try:
@@ -457,13 +494,11 @@ if importlib.util.find_spec("vllm") is not None:
     # Allow unsloth dynamic quants to work
     def is_layer_skipped_bnb(prefix: str, llm_int8_skip_modules):
         components = prefix.split('.')
-        # Any skip module exactly matching a component
         vllm_check = any(
             module_name in components
             for module_name in llm_int8_skip_modules
         )
 
-        # Allow certain layers to not be quantized
         components = set(".".join(components[:i+1]) for i in range(len(components)))
         unsloth_check = len(set(llm_int8_skip_modules) & components) != 0
 
@@ -475,127 +510,131 @@ if importlib.util.find_spec("vllm") is not None:
         return quant_states
     def _dequantize_dq(self, quant_states):
         return quant_states
+    # Never hard import bnb here: a failure would break every fast_inference run, not just 4-bit.
     try:
-        # Same two homes as the quantization module: in tree, else the plugin.
-        _bnb_loader = _import_vllm_bnb_loader_module()
-        if _bnb_loader is None:
-            raise ImportError("no bitsandbytes model loader")
-        if hasattr(_bnb_loader, "dequantize_dq"):
-            _bnb_loader.dequantize_dq = dequantize_dq
-        elif hasattr(_bnb_loader.BitsAndBytesModelLoader, "_dequantize_dq"):
-            _bnb_loader.BitsAndBytesModelLoader._dequantize_dq = _dequantize_dq
-        pass
-    except:
-        pass
+        from .vllm_bnb import resolve as _resolve_vllm_bnb
+        _vllm_bnb, _bnb_loader, _vllm_bnb_source = _resolve_vllm_bnb()
+    except Exception as _e:
+        _vllm_bnb, _bnb_loader, _vllm_bnb_source = None, None, None
+        _vllm_bnb_error = f"{type(_e).__name__}: {_e}"
+    def _patch_bnb_loader(_bnb_loader):
+        try:
+            if _bnb_loader is None:
+                raise ImportError("no bitsandbytes model loader")
+            if hasattr(_bnb_loader, "dequantize_dq"):
+                _bnb_loader.dequantize_dq = dequantize_dq
+            elif hasattr(_bnb_loader.BitsAndBytesModelLoader, "_dequantize_dq"):
+                _bnb_loader.BitsAndBytesModelLoader._dequantize_dq = _dequantize_dq
+            pass
+        except:
+            pass
+    _patch_bnb_loader(_bnb_loader)
 
     # Patch apply_bnb_4bit
-    # vLLM 0.28 (PR #43529) moved bitsandbytes out of tree into vllm-bnb-plugin,
-    # which re-exports the same names, so patch whichever is installed. Hard
-    # importing the in-tree path took out every fast_inference run, not just 4-bit.
-    _vllm_bnb = None
-    for _bnb_path in (
-        "vllm.model_executor.layers.quantization.bitsandbytes",  # vLLM <= 0.27.1
-        "vllm_bnb_plugin.bitsandbytes",                          # vLLM >= 0.28
-    ):
-        try:
-            _vllm_bnb = importlib.import_module(_bnb_path)
-            break
-        except ImportError:
-            continue
-    if _vllm_bnb is None:
-        # No bnb to wrap: only 4-bit needs this patch, and load_vllm raises there with install instructions, so the rest of this module stays usable.
-        def _apply_4bit_weight(self, layer, x, bias = None):
-            raise RuntimeError("Unsloth: `pip install vllm-bnb-plugin` for load_in_4bit.")
-    elif not hasattr(_vllm_bnb, "apply_bnb_4bit"):
-        # Make the compute dtype dynamic instead of forcing torch.bfloat16
-        def _apply_4bit_weight(
-            self,
-            layer: torch.nn.Module,
-            x: torch.Tensor,
-            bias: Optional[torch.Tensor] = None,
-        ) -> torch.Tensor:
-            from bitsandbytes import matmul_4bit
+    def _make_apply_4bit_weight(_vllm_bnb):
+        if _vllm_bnb is None:
+            # No bnb to wrap: only 4-bit needs this patch, and load_vllm raises there with install instructions, so the rest of this module stays usable.
+            def _apply_4bit_weight(self, layer, x, bias = None):
+                raise RuntimeError("Unsloth: `pip install vllm-bnb-plugin==0.0.3` for load_in_4bit.")
+        elif not hasattr(_vllm_bnb, "apply_bnb_4bit"):
+            # Make the compute dtype dynamic instead of forcing torch.bfloat16
+            def _apply_4bit_weight(
+                self,
+                layer: torch.nn.Module,
+                x: torch.Tensor,
+                bias: Optional[torch.Tensor] = None,
+            ) -> torch.Tensor:
+                from bitsandbytes import matmul_4bit
 
-            original_type = x.dtype
-            original_shape = x.shape
-            reshape_after_matmul = False
-            if x.ndim > 2:
-                x = x.reshape(-1, x.size(-1))
-                reshape_after_matmul = True
+                original_type = x.dtype
+                original_shape = x.shape
+                reshape_after_matmul = False
+                if x.ndim > 2:
+                    x = x.reshape(-1, x.size(-1))
+                    reshape_after_matmul = True
 
-            qweight = layer.weight
-            quant_states = qweight.bnb_quant_state
-            offsets = qweight.bnb_shard_offsets
-            inference_dtype = quant_states[0].dtype
-            bf_x = x.to(inference_dtype) # Originally used bfloat16
+                qweight = layer.weight
+                quant_states = qweight.bnb_quant_state
+                offsets = qweight.bnb_shard_offsets
+                inference_dtype = quant_states[0].dtype
+                bf_x = x.to(inference_dtype) # Originally used bfloat16
 
-            out_dim_0 = x.shape[0]
-            out_dim_1 = sum(
-                [quant_state[1].shape[0] for quant_state in quant_states.items()])
-            out = torch.empty(out_dim_0,
-                              out_dim_1,
-                              dtype=inference_dtype,
-                              device=x.device)
+                out_dim_0 = x.shape[0]
+                out_dim_1 = sum(
+                    [quant_state[1].shape[0] for quant_state in quant_states.items()])
+                out = torch.empty(out_dim_0,
+                                  out_dim_1,
+                                  dtype=inference_dtype,
+                                  device=x.device)
 
-            current_index = 0
-            for i in range(len(quant_states)):
-                output_size = quant_states[i].shape[0]
-                # matmul_4bit's out kwarg is more efficient but infeasible until bitsandbytes bug TimDettmers/bitsandbytes issue 1235 is fixed.
-                out[:, current_index:current_index + output_size] = matmul_4bit(
-                    bf_x, qweight[offsets[i]:offsets[i + 1]].t(), quant_states[i])
+                current_index = 0
+                for i in range(len(quant_states)):
+                    output_size = quant_states[i].shape[0]
+                    # matmul_4bit's out kwarg is more efficient but infeasible until bitsandbytes bug TimDettmers/bitsandbytes issue 1235 is fixed.
+                    out[:, current_index:current_index + output_size] = matmul_4bit(
+                        bf_x, qweight[offsets[i]:offsets[i + 1]].t(), quant_states[i])
 
-                current_index += output_size
+                    current_index += output_size
 
-            out = out.to(original_type)
+                out = out.to(original_type)
 
-            if reshape_after_matmul:
-                out = out.view(*original_shape[:-1], out.size(-1))
+                if reshape_after_matmul:
+                    out = out.view(*original_shape[:-1], out.size(-1))
 
-            if bias is not None:
-                out += bias
+                if bias is not None:
+                    out += bias
 
-            return out
-    else:
-        # Newer vLLM versions have _apply_bnb_4bit
-        apply_bnb_4bit = _vllm_bnb.apply_bnb_4bit
-        def _apply_4bit_weight(
-            self,
-            layer: torch.nn.Module,
-            x: torch.Tensor,
-            bias: Optional[torch.Tensor] = None,
-        ) -> torch.Tensor:
-            original_type = x.dtype
-            original_shape = x.shape
-            reshape_after_matmul = False
-            if x.ndim > 2:
-                x = x.reshape(-1, x.size(-1))
-                reshape_after_matmul = True
+                return out
+        else:
+            # Newer vLLM versions have _apply_bnb_4bit
+            apply_bnb_4bit = _vllm_bnb.apply_bnb_4bit
+            # With UNSLOTH_VLLM_NF4_KERNELS=0 the op is still installed and runs the plugin's loop.
+            try:
+                from .vllm_nf4 import apply_nf4 as _unsloth_apply_nf4
+                apply_bnb_4bit = _unsloth_apply_nf4() or apply_bnb_4bit
+            except Exception:
+                pass
+            def _apply_4bit_weight(
+                self,
+                layer: torch.nn.Module,
+                x: torch.Tensor,
+                bias: Optional[torch.Tensor] = None,
+            ) -> torch.Tensor:
+                original_type = x.dtype
+                original_shape = x.shape
+                reshape_after_matmul = False
+                if x.ndim > 2:
+                    x = x.reshape(-1, x.size(-1))
+                    reshape_after_matmul = True
 
-            qweight = layer.weight
-            quant_states = qweight.bnb_quant_state
-            offsets = qweight.bnb_shard_offsets
-            inference_dtype = quant_states[0].dtype
-            bf_x = x.to(inference_dtype) # Originally used bfloat16
+                qweight = layer.weight
+                quant_states = qweight.bnb_quant_state
+                offsets = qweight.bnb_shard_offsets
+                inference_dtype = quant_states[0].dtype
+                bf_x = x.to(inference_dtype) # Originally used bfloat16
 
-            out_dim_0 = x.shape[0]
-            out_dim_1 = sum(
-                [quant_state[1].shape[0] for quant_state in quant_states.items()])
-            out = torch.empty(out_dim_0,
-                              out_dim_1,
-                              dtype=inference_dtype,
-                              device=x.device)
-            apply_bnb_4bit(bf_x, qweight, offsets, out)
-            out = out.to(original_type)
+                out_dim_0 = x.shape[0]
+                out_dim_1 = sum(
+                    [quant_state[1].shape[0] for quant_state in quant_states.items()])
+                out = torch.empty(out_dim_0,
+                                  out_dim_1,
+                                  dtype=inference_dtype,
+                                  device=x.device)
+                apply_bnb_4bit(bf_x, qweight, offsets, out)
+                out = out.to(original_type)
 
-            if reshape_after_matmul:
-                out = out.view(*original_shape[:-1], out.size(-1))
+                if reshape_after_matmul:
+                    out = out.view(*original_shape[:-1], out.size(-1))
 
-            if bias is not None:
-                out += bias
+                if bias is not None:
+                    out += bias
 
-            return out
+                return out
+            pass
         pass
+        return _apply_4bit_weight
     pass
+    _apply_4bit_weight = _make_apply_4bit_weight(_vllm_bnb)
 
     def patch_vllm_bitsandbytes():
         # All Unsloth Zoo code licensed under LGPLv3
@@ -603,7 +642,6 @@ if importlib.util.find_spec("vllm") is not None:
         _vllm_bnb.is_layer_skipped_bnb = is_layer_skipped_bnb
         _vllm_bnb.BitsAndBytesLinearMethod._apply_4bit_weight = _apply_4bit_weight
 
-        # Disable all not supported messages
         try:
             from vllm.config import logger as vllm_config_logger
         except:
@@ -616,17 +654,47 @@ if importlib.util.find_spec("vllm") is not None:
         del vllm_config_logger
     pass
 
-    # `object` keeps the class definition legal with no bnb; it is never installed then.
-    _BitsAndBytesConfigBase = (
-        _vllm_bnb.BitsAndBytesConfig if _vllm_bnb is not None else object
-    )
+    def _make_bnb_config_class(_vllm_bnb):
+        # `object` keeps the class definition legal with no bnb; it is never installed then.
+        _BitsAndBytesConfigBase = (
+            _vllm_bnb.BitsAndBytesConfig if _vllm_bnb is not None else object
+        )
 
-    class BitsAndBytesConfig(_BitsAndBytesConfigBase):
-        # All Unsloth Zoo code licensed under LGPLv3
-        def __init__(self, *args, **kwargs):
-            kwargs["bnb_4bit_compute_dtype"] = _resolve_bnb_compute_dtype(kwargs)
-            print(f"Unsloth: vLLM Bitsandbytes config using kwargs = {kwargs}")
-            super().__init__(*args, **kwargs)
+        class BitsAndBytesConfig(_BitsAndBytesConfigBase):
+            # All Unsloth Zoo code licensed under LGPLv3
+            def __init__(self, *args, **kwargs):
+                kwargs["bnb_4bit_compute_dtype"] = _resolve_bnb_compute_dtype(kwargs)
+                print(f"Unsloth: vLLM Bitsandbytes config using kwargs = {kwargs}")
+                super().__init__(*args, **kwargs)
+        return BitsAndBytesConfig
+    pass
+    BitsAndBytesConfig = _make_bnb_config_class(_vllm_bnb)
+
+    def _ensure_vllm_bnb():
+        """Install vllm-bnb-plugin at first 4-bit use and bind it as import would have (UNSLOTH_VLLM_BNB_AUTO_INSTALL=0 opts out)."""
+        global _vllm_bnb, _bnb_loader, _vllm_bnb_source, _vllm_bnb_error, _apply_4bit_weight, BitsAndBytesConfig
+        if _vllm_bnb is not None: return True
+        from . import vllm_bnb as _vb
+        # A plugin that is installed but failed to load is reported, not reinstalled.
+        if _vllm_bnb_error is not None or importlib.util.find_spec("vllm_bnb_plugin") is not None: return False
+        if os.environ.get("UNSLOTH_VLLM_BNB_AUTO_INSTALL", "1") == "0": return False
+        print(f"Unsloth: vLLM {vllm_version} has no built-in bitsandbytes, so installing {_vb.PLUGIN_SPEC} for load_in_4bit.")
+        ok, output = _vb.install_plugin()
+        if not ok:
+            _vllm_bnb_error = f"`{_vb.INSTALL_HINT}` failed: {output}"
+            return False
+        try:
+            _vb.reset()
+            _vllm_bnb, _bnb_loader, _vllm_bnb_source = _vb.resolve()
+        except Exception as e:
+            _vllm_bnb_error = f"{type(e).__name__}: {e}"
+            return False
+        if _vllm_bnb is None: return False
+        _patch_bnb_loader(_bnb_loader)
+        _apply_4bit_weight = _make_apply_4bit_weight(_vllm_bnb)
+        BitsAndBytesConfig = _make_bnb_config_class(_vllm_bnb)
+        patch_vllm_bitsandbytes()
+        return True
     pass
 
     def patch_vllm_compute_dtype(dtype = torch.float16):
@@ -724,6 +792,10 @@ else:
         return
     pass
 
+    def _ensure_vllm_bnb():
+        return False
+    pass
+
     def patch_vllm_compute_dtype():
         return
     pass
@@ -771,7 +843,6 @@ if _bitsandbytes_is_usable():
         `quant_state.bitsandbytes__[nf4/fp4]` item may hold minor non-tensor items.
         """
 
-        # unpacking tensor with non-tensor components
         qs_key = [k for k, v in qs_dict.items() if "quant_state" in k and isinstance(v, torch.Tensor)]
         if not len(qs_key) and "quant_type" not in qs_dict:
             raise ValueError("Expected packed or unpacked quant_state items, found neither")
@@ -780,7 +851,6 @@ if _bitsandbytes_is_usable():
                 f"There should be exactly one `quant_state` item with ending from {cls.valid_qs_type_keys}.\nDetected {qs_key}.",
             )
 
-        # unpacking minor and non-tensor quant state items if necessary
         if len(qs_key) == 1:
             first_qs_key = qs_key[0]
             qs_dict.update(unpack_tensor_to_dict(qs_dict.pop(first_qs_key)))
@@ -872,22 +942,331 @@ def patch_vllm_untiled_moe_experts():
 pass
 
 
+def _unsloth_compiled_forward_target(forward):
+    """The module-level `X_forward` a compiled `X.forward` delegates to, or None."""
+    try:
+        func = inspect.unwrap(forward)
+        if not str(getattr(func, "__module__", "")).startswith("unsloth_compiled_module"):
+            return None
+        tree = ast.parse(textwrap.dedent(inspect.getsource(func)))
+    except (AttributeError, OSError, SyntaxError, TypeError, ValueError):
+        return None
+    node = tree.body[0] if len(tree.body) == 1 else None
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return None
+    body = [x for x in node.body if not (isinstance(x, ast.Expr) and isinstance(x.value, ast.Constant))]
+    if len(body) != 1 or not isinstance(body[0], ast.Return):
+        return None
+    call = body[0].value
+    if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)):
+        return None
+    if not (call.args and isinstance(call.args[0], ast.Name) and call.args[0].id == "self"):
+        return None
+    target = getattr(func, "__globals__", {}).get(call.func.id)
+    return target if callable(target) and target is not func else None
+pass
+
+
+def patch_vllm_transformers_attention_interface():
+    """Let vLLM's source-based attention lookup follow a compiled forward to its delegated `X_forward`."""
+    try:
+        from vllm.model_executor.models.transformers.fusers import attention as _attention
+    except Exception:
+        return False
+    original = getattr(_attention, "interface_call", None)
+    if original is None:
+        return False
+    if getattr(original, "__unsloth_follows_compiled_forward__", False):
+        return True
+
+    @functools.cache
+    def interface_call(forward):
+        call = original(forward)
+        if call is not None:
+            return call
+        target = _unsloth_compiled_forward_target(forward)
+        return original(target) if target is not None else None
+
+    interface_call.__unsloth_follows_compiled_forward__ = True
+    interface_call.__unsloth_original__ = original
+    _attention.interface_call = interface_call
+    return True
+pass
+
+
+_VLLM_DECORATED_HF_CLASSES = []
+_CLASS_DICT_SKIP = frozenset(("__dict__", "__weakref__", "__doc__"))
+
+
+def _copy_function(func):
+    if not isinstance(func, types.FunctionType):
+        return func
+    copy = types.FunctionType(func.__code__, func.__globals__, func.__name__, func.__defaults__, func.__closure__)
+    copy.__kwdefaults__ = func.__kwdefaults__
+    copy.__dict__.update(func.__dict__)
+    copy.__qualname__ = func.__qualname__
+    copy.__module__ = func.__module__
+    return copy
+pass
+
+
+def _isolate_vllm_decorated_class(owner, cls, before, bases, wrapper_cls):
+    """Move vLLM's in-place `support_torch_compile` edits of `cls` onto a private subclass, so `cls` stays trainable."""
+    mutated = {
+        key: value for key, value in cls.__dict__.items()
+        if key not in _CLASS_DICT_SKIP and (key not in before or before[key] is not value)
+    }
+    added_base = cls.__bases__ != bases
+    if not mutated and not added_base:
+        return None
+    namespace = dict(mutated)
+    namespace["__module__"] = cls.__module__
+    namespace["__qualname__"] = cls.__qualname__
+    # Private copy: vLLM swaps `forward.__code__` while it compiles.
+    namespace["forward"] = _copy_function(namespace.get("forward", getattr(cls, "forward", None)))
+    extra = tuple(base for base in cls.__bases__ if base not in bases)
+    if wrapper_cls is not None and wrapper_cls in cls.__bases__ and wrapper_cls not in extra:
+        extra = extra + (wrapper_cls,)
+    private = type(cls)(cls.__name__, (cls,) + extra, namespace)
+    moved = 0
+    modules = owner.modules() if isinstance(owner, torch.nn.Module) else ()
+    for module in modules:
+        if type(module) is cls:
+            module.__class__ = private
+            moved += 1
+    for key in mutated:
+        if key in before:
+            setattr(cls, key, before[key])
+        else:
+            delattr(cls, key)
+    if added_base:
+        cls.__bases__ = bases
+    return private, moved
+pass
+
+
+def patch_vllm_transformers_backend_class_isolation():
+    try:
+        from vllm.model_executor.models.transformers import base as _base
+    except Exception:
+        return False
+    Base = getattr(_base, "Base", None)
+    original_decorator = getattr(_base, "support_torch_compile", None)
+    if Base is None or original_decorator is None:
+        return False
+    if getattr(Base.__init__, "__unsloth_isolates_classes__", False):
+        return True
+    try:
+        from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper as wrapper_cls
+    except Exception:
+        wrapper_cls = None
+
+    def _recording(decorate):
+        def apply(cls):
+            if not isinstance(cls, type):
+                return decorate(cls)
+            before = dict(cls.__dict__)
+            bases = cls.__bases__
+            result = decorate(cls)
+            _VLLM_DECORATED_HF_CLASSES.append((cls, before, bases))
+            return result
+        return apply
+
+    @functools.wraps(original_decorator)
+    def support_torch_compile(*args, **kwargs):
+        if len(args) == 1 and not kwargs and isinstance(args[0], type):
+            return _recording(original_decorator)(args[0])
+        return _recording(original_decorator(*args, **kwargs))
+
+    original_init = Base.__init__
+
+    @functools.wraps(original_init)
+    def __init__(self, *args, **kwargs):
+        mark = len(_VLLM_DECORATED_HF_CLASSES)
+        try:
+            original_init(self, *args, **kwargs)
+        finally:
+            records = _VLLM_DECORATED_HF_CLASSES[mark:]
+            del _VLLM_DECORATED_HF_CLASSES[mark:]
+            # Reverse order: a class decorated twice must end on its first snapshot.
+            for cls, before, bases in reversed(records):
+                _isolate_vllm_decorated_class(self, cls, before, bases, wrapper_cls)
+
+    __init__.__unsloth_isolates_classes__ = True
+    _base.support_torch_compile = support_torch_compile
+    Base.__init__ = __init__
+    return True
+pass
+
+
+def _stacked_moe_lora_class(model_type):
+    """vLLM class to mark as 3D MoE LoRA, or None. Only transformers >= 5 stacks the experts into 3D tensors."""
+    if model_type == "qwen3_moe":
+        from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeExperts  # noqa: F401
+        from vllm.model_executor.models.qwen3_moe import Qwen3MoeForCausalLM
+        return Qwen3MoeForCausalLM
+    if model_type == "deepseek_v2":
+        from transformers.models.deepseek_v2.modeling_deepseek_v2 import DeepseekV2Experts  # noqa: F401
+        from vllm.model_executor.models.deepseek_v2 import DeepseekV2ForCausalLM
+        return DeepseekV2ForCausalLM
+    if model_type == "deepseek_v3":
+        from transformers.models.deepseek_v3.modeling_deepseek_v3 import DeepseekV3Experts  # noqa: F401
+        from vllm.model_executor.models.deepseek_v2 import DeepseekV3ForCausalLM
+        return DeepseekV3ForCausalLM
+    return None
+pass
+
+
 def patch_vllm_stacked_moe_lora(config):
     """Set is_3d_moe_weight so vLLM serves the stacked expert adapter; its 2D wrapper cannot (vllm-project/vllm#41754)."""
     # All Unsloth Zoo code licensed under LGPLv3
     model_type = getattr(getattr(config, "text_config", None) or config, "model_type", None)
-    if model_type != "qwen3_moe": return False
+    if model_type not in ("qwen3_moe", "deepseek_v2", "deepseek_v3"): return False
     try:
         from vllm.lora.layers.fused_moe import FusedMoE3DWithLoRA  # noqa: F401
-        from vllm.model_executor.models.qwen3_moe import Qwen3MoeForCausalLM
-        # Only transformers >= 5 stacks the experts into 3D tensors.
-        from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeExperts  # noqa: F401
+        cls = _stacked_moe_lora_class(model_type)
     except Exception as e:
         logger.info(f"Unsloth: not marking {model_type} as a 3D MoE LoRA model in vLLM: {e}")
         return False
-    if getattr(Qwen3MoeForCausalLM, "is_3d_moe_weight", False) is not True:
-        Qwen3MoeForCausalLM.is_3d_moe_weight = True
+    if getattr(cls, "is_3d_moe_weight", False) is not True:
+        cls.is_3d_moe_weight = True
     return True
+pass
+
+
+
+# vLLM >= 0.16 (csrc/cumem_allocator.cpp) asks cuMemCreate for a FABRIC handle whenever the device reports fabric
+# support, and on CUDA_ERROR_NOT_PERMITTED / NOT_SUPPORTED (no IMEX channel, i.e. every single-node box) creates
+# again with a POSIX fd. It does that on every standby wake_up, and the refused attempt is the slow part: about
+# 0.45 s per wake for a 16 GB KV cache on an L4. The refusal is fixed per process and device, so it is probed once
+# here; afterwards the wake maps a POSIX fd handle directly with the flags vLLM's own fallback would use, and writes
+# the handle back where vLLM's unmap_and_release reads it. Any failure falls back to vLLM's create_and_map.
+_CUMEM_FAST_STATE = {}
+
+
+def _cumem_driver():
+    import ctypes
+    state = _CUMEM_FAST_STATE
+    if "lib" in state: return state["lib"]
+    lib = None
+    try:
+        lib = ctypes.CDLL("libcuda.so.1")
+    except OSError:
+        lib = None
+    state["lib"] = lib
+    return lib
+pass
+
+
+def _cumem_prop(device, handle_type):
+    import ctypes
+
+    class _Location(ctypes.Structure):
+        _fields_ = [("type", ctypes.c_int), ("id", ctypes.c_int)]
+
+    class _AllocFlags(ctypes.Structure):
+        _fields_ = [("compressionType", ctypes.c_ubyte), ("gpuDirectRDMACapable", ctypes.c_ubyte),
+                    ("usage", ctypes.c_ushort), ("reserved", ctypes.c_ubyte * 4)]
+
+    class _Prop(ctypes.Structure):
+        _fields_ = [("type", ctypes.c_int), ("requestedHandleTypes", ctypes.c_int), ("location", _Location),
+                    ("win32HandleMetaData", ctypes.c_void_p), ("allocFlags", _AllocFlags)]
+
+    lib = _cumem_driver()
+    prop = _Prop()
+    prop.type = 1                      # CU_MEM_ALLOCATION_TYPE_PINNED
+    prop.requestedHandleTypes = handle_type
+    prop.location.type = 1             # CU_MEM_LOCATION_TYPE_DEVICE
+    prop.location.id = device
+    rdma = ctypes.c_int(0)
+    # CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED = 110 (116 is the non-VMM attribute), as vLLM queries it
+    if lib.cuDeviceGetAttribute(ctypes.byref(rdma), 110, device) == 0 and rdma.value:
+        prop.allocFlags.gpuDirectRDMACapable = 1
+    return prop
+pass
+
+
+def _cumem_fabric_refused(device):
+    """True when this device reports fabric support but cuMemCreate refuses a FABRIC handle (vLLM then retries)."""
+    import ctypes
+    state = _CUMEM_FAST_STATE.setdefault("fabric_refused", {})
+    if device in state: return state[device]
+    refused = False
+    lib = _cumem_driver()
+    fab = ctypes.c_int(0)
+    # CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED = 128
+    if lib is not None and lib.cuDeviceGetAttribute(ctypes.byref(fab), 128, device) == 0 and fab.value:
+        handle = ctypes.c_ulonglong(0)
+        granularity = ctypes.c_size_t(0)
+        prop = _cumem_prop(device, 8)  # CU_MEM_HANDLE_TYPE_FABRIC
+        lib.cuMemGetAllocationGranularity(ctypes.byref(granularity), ctypes.byref(prop), 0)
+        ret = lib.cuMemCreate(ctypes.byref(handle), ctypes.c_size_t(max(granularity.value, 1 << 21)),
+                              ctypes.byref(prop), ctypes.c_ulonglong(0))
+        if ret == 0:
+            lib.cuMemRelease(handle)
+        refused = ret in (800, 801)  # CUDA_ERROR_NOT_PERMITTED, CUDA_ERROR_NOT_SUPPORTED
+    state[device] = refused
+    return refused
+pass
+
+
+def _vllm_cumem_requests_fabric():
+    # The FABRIC first attempt is in vLLM 0.16.0 and later; older vLLM creates with no handle type at all.
+    state = _CUMEM_FAST_STATE
+    if "requests_fabric" not in state:
+        try:
+            state["requests_fabric"] = Version(vllm_version) >= Version("0.16.0")
+        except Exception:
+            state["requests_fabric"] = False
+    return state["requests_fabric"]
+pass
+
+
+def _cumem_create_and_map(handle, vllm_create_and_map):
+    """vLLM's create_and_map, without the refused FABRIC attempt it repeats on every wake (see above)."""
+    import ctypes
+    if (
+        os.environ.get("UNSLOTH_VLLM_STANDBY_FAST_WAKE", "1") == "0"
+        or getattr(torch.version, "hip", None) is not None
+        or not isinstance(handle, tuple) or len(handle) != 4
+        or not _vllm_cumem_requests_fabric()
+        or _cumem_driver() is None
+    ):
+        return vllm_create_and_map(handle)
+    try:
+        device, size, d_mem, p_handle = (int(x) for x in handle)
+        if not p_handle or not _cumem_fabric_refused(device):
+            return vllm_create_and_map(handle)
+        lib = _cumem_driver()
+        current = ctypes.c_void_p(0)
+        if lib.cuCtxGetCurrent(ctypes.byref(current)) != 0 or not current.value:
+            return vllm_create_and_map(handle)
+        new_handle = ctypes.c_ulonglong(0)
+        prop = _cumem_prop(device, 1)  # CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, vLLM's fallback
+        if lib.cuMemCreate(ctypes.byref(new_handle), ctypes.c_size_t(size), ctypes.byref(prop), ctypes.c_ulonglong(0)) != 0:
+            return vllm_create_and_map(handle)
+        if lib.cuMemMap(ctypes.c_ulonglong(d_mem), ctypes.c_size_t(size), ctypes.c_size_t(0), new_handle, ctypes.c_ulonglong(0)) != 0:
+            lib.cuMemRelease(new_handle)
+            return vllm_create_and_map(handle)
+
+        class _Location(ctypes.Structure):
+            _fields_ = [("type", ctypes.c_int), ("id", ctypes.c_int)]
+
+        class _Access(ctypes.Structure):
+            _fields_ = [("location", _Location), ("flags", ctypes.c_int)]
+
+        access = _Access()
+        access.location.type, access.location.id, access.flags = 1, device, 3  # device, PROT_READWRITE
+        if lib.cuMemSetAccess(ctypes.c_ulonglong(d_mem), ctypes.c_size_t(size), ctypes.byref(access), ctypes.c_size_t(1)) != 0:
+            lib.cuMemUnmap(ctypes.c_ulonglong(d_mem), ctypes.c_size_t(size))
+            lib.cuMemRelease(new_handle)
+            return vllm_create_and_map(handle)
+        # vLLM's unmap_and_release reads the handle through this pointer on the next sleep.
+        ctypes.c_ulonglong.from_address(p_handle).value = new_handle.value
+        _CUMEM_FAST_STATE["fast_maps"] = _CUMEM_FAST_STATE.get("fast_maps", 0) + 1
+        return None
+    except Exception:
+        return vllm_create_and_map(handle)
 pass
 
 
@@ -950,8 +1329,12 @@ def patch_vllm_enable_sleep_mode():
     def sleep(
             self,
             offload_tags: Optional[Union[Tuple[str, ...],
-                                            str]] = None) -> None:
+                                            str]] = None,
+            discardable = (),
+            *args, **kwargs) -> None:
         """Sleep mode: offload allocations with offload_tags to CPU, discard the rest."""
+        # vLLM >= 0.34 calls sleep() with discardable (weights vLLM may drop); Unsloth never
+        # offloads weights (shared with training), so it's ignored; *args/**kwargs absorb new args.
         if offload_tags is None:
             # by default, allocated tensors are offloaded on sleep
             offload_tags = (MemAllocator.default_tag, )
@@ -975,6 +1358,9 @@ def patch_vllm_enable_sleep_mode():
             if data.tag == 'weights':
                 # Weights are unsloth-managed; don't offload/delete them here.
                 continue
+            if getattr(data, "is_asleep", False):
+                # vLLM >= 0.34 tracks is_asleep; an already released handle must not be released twice.
+                continue
             if data.tag in offload_tags:
                 size_in_bytes = handle[1]
                 cpu_backup_tensor = torch.empty(
@@ -989,6 +1375,8 @@ def patch_vllm_enable_sleep_mode():
             logger.debug(f"data's tag is {data.tag} and is offloaded to cpu? {data.tag in offload_tags}")
 
             unmap_and_release(handle)
+            if hasattr(data, "is_asleep"):
+                data.is_asleep = True
             true_offloads += 1
         pass
 
@@ -1004,9 +1392,15 @@ def patch_vllm_enable_sleep_mode():
             if data.tag == "weights":
                 # Weights are unsloth-managed; don't onload/create them here.
                 continue
+            if hasattr(data, "is_asleep") and not data.is_asleep:
+                # vLLM >= 0.34: still mapped, mapping it again would fail.
+                continue
             if tags is None or data.tag in tags:
                 handle = data.handle
-                create_and_map(handle)
+                if DEVICE_TYPE == "xpu": create_and_map(handle)
+                else: _cumem_create_and_map(handle, create_and_map)
+                if hasattr(data, "is_asleep"):
+                    data.is_asleep = False
                 if data.cpu_backup_tensor is not None:
                     cpu_backup_tensor = data.cpu_backup_tensor
                     if cpu_backup_tensor is not None:
@@ -1070,12 +1464,17 @@ def patch_vllm_enable_sleep_mode():
 pass
 
 
+# Shared by every wrapper patch_vllm_reset_caches_on_sleep installs (it runs on every load), so nesting is seen across them.
+_VLLM_SLEEP_DEPTH = __import__("threading").local()
+
+
 def patch_vllm_reset_caches_on_sleep():
     # Vision GRPO + standby crashes: multimodal (P0/P1) and encoder caches hold GPU tensors that sleep() unmaps; reset
     # them before each sleep, while still mapped, or the next access faults or caches desync; no-op for text; wrap every
     # engine class so use_async/use_engine can't bypass it.
     import functools
     _warned = set()
+    _sleep_depth = _VLLM_SLEEP_DEPTH
 
     def _reset_caches(obj):
         # reset_encoder_cache lives on llm_engine for LLM, on the engine itself otherwise.
@@ -1097,8 +1496,16 @@ def patch_vllm_reset_caches_on_sleep():
         @functools.wraps(_orig_sleep)
         def new_sleep(self, *args, **kwargs):
             _reset_caches(self)
+            # LLM.sleep calls llm_engine.sleep, which is wrapped too: one full collection per outermost sleep. A full
+            # gc costs ~0.1 s per pass on a GRPO process heap, and standby sleeps every step.
+            if getattr(_sleep_depth, "n", 0):
+                return _orig_sleep(self, *args, **kwargs)
             gc.collect()
-            return _orig_sleep(self, *args, **kwargs)
+            _sleep_depth.n = 1
+            try:
+                return _orig_sleep(self, *args, **kwargs)
+            finally:
+                _sleep_depth.n = 0
         cls.sleep = new_sleep
         cls._unsloth_reset_caches_on_sleep = True
 
@@ -1106,6 +1513,445 @@ def patch_vllm_reset_caches_on_sleep():
                 getattr(vllm, "AsyncLLMEngine", None)):
         _wrap_sleep(cls)
     logger.info("Unsloth: patched vLLM sleep to reset multimodal/encoder caches.")
+pass
+
+
+# Standby keep-awake: a standby GRPO step is wake_up -> generate -> sleep -> train. Sleep unmaps the KV cache and runs
+# gc + empty_cache, wake re-creates and maps every KV handle, and the emptied torch cache makes the next training step
+# cudaMalloc its segments again: about 0.5-0.7 s per step (L4 / A100, Qwen3-0.6B). When the training step measurably
+# fits in the memory left beside the mapped KV, keep vLLM awake instead. The first step always sleeps (it measures the
+# training step), every step re-checks the fit against its own rollout size, and a step that does not fit sleeps as
+# before. Only the sleep that ends a rollout may be skipped: the engine's owner (a trainer, TRL's VLLMGeneration) calling
+# it from the same call that ran the generate. A skipped sleep still resets the prefix and encoder caches, as sleep does.
+# Under torch.distributed every rank keeps vLLM awake or none does. A CUDA out of memory error while vLLM was kept awake
+# turns keep-awake off for the rest of the process. Numerics are unchanged: sleep only unmaps memory.
+# UNSLOTH_VLLM_STANDBY_KEEP_AWAKE=0 always sleeps.
+_STANDBY_KEEP_AWAKE = {"kept_awake": 0, "slept": 0, "last": None, "announced": False, "disabled": None, "oom_mark": None}
+_STANDBY_KEEP_AWAKE_SAFETY = 1.2
+_STANDBY_KEEP_AWAKE_HISTORY = 16
+
+
+def standby_keep_awake_stats():
+    """Counters of the standby keep-awake decision: steps kept awake, steps slept, the last decision's inputs, and why
+    keep-awake was turned off for this process (None while it is on)."""
+    s = _STANDBY_KEEP_AWAKE
+    return {"kept_awake": s["kept_awake"], "slept": s["slept"], "last": s["last"], "disabled": s.get("disabled")}
+pass
+
+
+def _standby_keep_awake_enabled():
+    if DEVICE_TYPE != "cuda": return False
+    return os.environ.get("UNSLOTH_VLLM_STANDBY_KEEP_AWAKE", "1").strip().lower() not in ("0", "false", "no", "off")
+pass
+
+
+def _standby_memory_point():
+    """(reserved, all-time reserved peak, allocated) bytes on the current device, over every pool."""
+    stats = torch.cuda.memory_stats()
+    return (int(stats.get("reserved_bytes.all.current", 0)), int(stats.get("reserved_bytes.all.peak", 0)),
+            int(stats.get("allocated_bytes.all.current", 0)))
+pass
+
+
+def _standby_pool_cache():
+    """(default pool, private pools) cached but unallocated bytes on the current device. Only the default pool's large
+    segments are cache the next training step allocates from; private pools (vLLM's cumem pool, the held cuBLAS
+    workspace pool, CUDA graph pools) and segments without a pool id are reserved memory training cannot reuse."""
+    device = torch.cuda.current_device()
+    default, private = 0, 0
+    for segment in torch.cuda.memory_snapshot():
+        if segment.get("device", device) != device: continue
+        total = int(segment.get("total_size", 0))
+        cached = max(0, total - int(segment.get("active_size", total)))
+        if tuple(segment.get("segment_pool_id", None) or (-1, -1)) == (0, 0):
+            if segment.get("segment_type", "large") != "small": default += cached
+        else:
+            private += cached
+    return default, private
+pass
+
+
+def _standby_pending(tokens, private_cached = None):
+    """The start point of the coming training step's measurement."""
+    _, peak, allocated = _standby_memory_point()
+    if private_cached is None: private_cached = _standby_pool_cache()[1]
+    return {"allocated": allocated, "peak": peak, "tokens": tokens, "private_cached": private_cached}
+pass
+
+
+def _standby_state(llm):
+    """Per-engine measurements: one engine's training steps say nothing about another's memory."""
+    state = getattr(llm, "_unsloth_standby_keep_awake_state", None)
+    if state is None:
+        state = {"measured": [], "pending": None, "rollout_tokens": 0, "rollout_caller": None, "depth": 0}
+        try: llm._unsloth_standby_keep_awake_state = state
+        except Exception: pass
+    return state
+pass
+
+
+def _standby_close_measurement(s):
+    """At the first wake_up after a sleep or a kept-awake step: the training step's working set, from what was
+    allocated when it started to torch's reserved high water during it. reserved only grows between the two points
+    unless something empties the cache, so the high water is the later of now and the all-time peak when the step set
+    a new peak; otherwise the step stayed under the old peak, which bounds it from above. Counting from allocated (not
+    reserved) keeps the cached blocks a kept-awake step reuses in its working set, so the estimate never decays."""
+    pend = s["pending"]
+    if pend is None: return
+    s["pending"] = None
+    if pend["tokens"] <= 0: return  # no rollout since that sleep (the trainer's first sleep at init): nothing trained
+    reserved, peak, _ = _standby_memory_point()
+    high = max(reserved, peak) if peak > pend["peak"] else max(reserved, pend["peak"])
+    # reserved also holds the private pools' cache, which is not the step's working set; only what stayed cached
+    # through the step is taken out, so a private cache that grew or shrank during it never shrinks the estimate
+    private = min(pend.get("private_cached", 0), _standby_pool_cache()[1])
+    s["measured"].append((max(0, high - pend["allocated"] - private), pend["tokens"]))
+    del s["measured"][:-_STANDBY_KEEP_AWAKE_HISTORY]
+pass
+
+
+def _standby_fits(s, tokens, cache):
+    """True when the coming training step, scaled to this rollout's padded size, fits in the memory training can use
+    (device free memory plus the reusable default-pool `cache`) with the safety factor and a margin, judged from this
+    engine's training steps measured so far."""
+    if not s["measured"]: return False, None
+    device_free, total = torch.cuda.mem_get_info()
+    free, total = int(device_free) + cache, int(total)
+    need = _STANDBY_KEEP_AWAKE_SAFETY * max(g * max(1.0, tokens / t) for g, t in s["measured"])
+    margin = max(1 << 30, int(0.05 * total))
+    info = {"need_gb": round(need / 1e9, 3), "free_gb": round(free / 1e9, 3), "cache_gb": round(cache / 1e9, 3),
+            "margin_gb": round(margin / 1e9, 3), "rollout_tokens": tokens}
+    return need + margin <= free, info
+pass
+
+
+def _standby_rollout_tokens(outputs):
+    # Padded size of the rollout: rows x the longest prompt + completion, an upper bound on what training holds.
+    rows, longest = 0, 0
+    for out in outputs if isinstance(outputs, (list, tuple)) else ():
+        prompt = len(getattr(out, "prompt_token_ids", None) or ())
+        for completion in getattr(out, "outputs", None) or ():
+            rows += 1
+            longest = max(longest, prompt + len(getattr(completion, "token_ids", None) or ()))
+    return rows * longest
+pass
+
+
+_STANDBY_OWNER_DEPTH = 16
+
+
+def _standby_owner_call(llm):
+    """(frame id, code) of the call driving this engine: the nearest calling frame that is a method of the object
+    owning the engine (self.llm is llm: TRL / Unsloth trainers, TRL's VLLMGeneration), looking past wrappers such as
+    Unsloth's generation hooks. None for anything else: a resume, a user's own generate or sleep, a callback. The
+    rollout's generate and its sleep run in that one live frame, so (id, code) cannot match a later call."""
+    frame = sys._getframe(1)
+    for _ in range(_STANDBY_OWNER_DEPTH):
+        if frame is None or frame.f_code.co_name == "<module>": return None
+        code = frame.f_code
+        try:
+            # a method's own self, not one a closure (a lambda, a nested hook) captured
+            owner = frame.f_locals.get("self", None) if "self" in code.co_varnames[:code.co_argcount] else None
+            if owner is not None and owner is not llm and getattr(owner, "llm", None) is llm:
+                return id(frame), code
+        except Exception:
+            pass
+        frame = frame.f_back
+    return None
+pass
+
+
+def _standby_oom_count():
+    return int(torch.cuda.memory_stats().get("num_ooms", 0))
+pass
+
+
+def _standby_check_oom(stats):
+    """Turn keep-awake off for this process when the allocator ran out of memory while vLLM was kept awake (the mark
+    is set by a kept-awake decision and cleared by a real sleep)."""
+    mark = stats.get("oom_mark")
+    if mark is None or stats.get("disabled"): return
+    try: ooms = _standby_oom_count()
+    except Exception: return
+    if ooms > mark:
+        stats["disabled"] = "out of memory while vLLM was kept awake"
+        print("Unsloth: Standby saw a CUDA out of memory error while vLLM was kept awake between steps, so vLLM "
+              "now sleeps after every rollout for the rest of this run.")
+pass
+
+
+def _standby_world_agrees(fits):
+    """Every rank keeps vLLM awake or none does. Each rank reaches this at the same rollout-ending sleep."""
+    import torch.distributed as dist
+    if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() <= 1: return fits, None
+    backend = str(dist.get_backend()).lower()
+    device = torch.device("cuda", torch.cuda.current_device()) if "nccl" in backend else torch.device("cpu")
+    flag = torch.tensor([1 if fits else 0], dtype = torch.int32, device = device)
+    dist.all_reduce(flag, op = dist.ReduceOp.MIN)
+    return bool(int(flag.item())), dist.get_world_size()
+pass
+
+
+def _standby_skip_resets(llm):
+    """What a level >= 1 sleep resets besides unmapping: the prefix cache (vLLM) and the encoder cache (Unsloth's
+    sleep wrapper), so a kept-awake step never reuses KV or vision embeddings computed before the weights changed.
+    False when the prefix cache could not be reset: then vLLM really sleeps."""
+    engine = getattr(llm, "llm_engine", llm)
+    fn = getattr(engine, "reset_encoder_cache", None)
+    if fn is not None:
+        try: fn()
+        except Exception: return False
+    fn = getattr(llm, "reset_prefix_cache", None)
+    if fn is None: return False
+    try: result = fn()
+    except Exception: return False
+    # vLLM 0.11.x drops the scheduler's bool (None); a reset only fails while requests run, and none do here
+    return result is None or bool(result)
+pass
+
+
+def patch_vllm_standby_keep_awake():
+    """Wrap vllm.LLM sleep / wake_up / generate / chat (outermost) with the standby keep-awake decision."""
+    LLM = getattr(vllm, "LLM", None)
+    if LLM is None or getattr(LLM, "_unsloth_standby_keep_awake", False): return
+    import functools
+    stats = _STANDBY_KEEP_AWAKE
+    _orig_sleep, _orig_wake_up = LLM.sleep, LLM.wake_up
+
+    def _counting(original):
+        @functools.wraps(original)
+        def call(self, *args, **kwargs):
+            s = _standby_state(self)
+            outermost = s.get("depth", 0) == 0
+            if outermost:
+                try: s["rollout_caller"] = _standby_owner_call(self)
+                except Exception: s["rollout_caller"] = None
+            s["depth"] = s.get("depth", 0) + 1
+            try:
+                outputs = original(self, *args, **kwargs)
+            finally:
+                s["depth"] -= 1
+            if outermost:
+                try: s["rollout_tokens"] += _standby_rollout_tokens(outputs)
+                except Exception: pass
+            return outputs
+        return call
+
+    @functools.wraps(_orig_sleep)
+    def sleep(self, *args, **kwargs):
+        level = kwargs.get("level", args[0] if args else 1)
+        try: level = int(level)
+        except Exception: level = 1
+        _standby_check_oom(stats)
+        if level < 1:
+            # level 0 only pauses scheduling: always honour it, and let its wake_up reach vLLM to resume
+            self._unsloth_standby_awake = False
+            return _orig_sleep(self, *args, **kwargs)
+        # Only the sleep that ends a rollout may be skipped: the owner's call that ran the generate. The trainer's
+        # first sleep, a resume, a user freeing the GPU, a callback: vLLM always sleeps.
+        s = _standby_state(self)
+        tokens, s["rollout_tokens"] = s["rollout_tokens"], 0
+        caller, s["rollout_caller"] = s.get("rollout_caller"), None
+        rollout_end = caller is not None
+        if rollout_end:
+            try: rollout_end = caller == _standby_owner_call(self)
+            except Exception: rollout_end = False
+        # Identical on every rank (env, device, call site), so every rank takes part in the agreement below.
+        enabled = rollout_end and _standby_keep_awake_enabled()
+        fits, info = False, None
+        s["pending"] = None
+        if enabled:
+            try:
+                _standby_close_measurement(s)
+                cache, private = _standby_pool_cache()
+                if tokens > 0 and not stats.get("disabled"):
+                    fits, info = _standby_fits(s, tokens, cache)
+                s["pending"] = _standby_pending(tokens, private)
+            except Exception as e:
+                fits, info = False, {"error": repr(e)}
+            if fits and not _standby_skip_resets(self):
+                fits, info = False, dict(info or {}, error = "prefix cache reset failed")
+            try:
+                fits, world = _standby_world_agrees(fits)
+                if world is not None: info = dict(info or {}, world_size = world)
+            except Exception as e:
+                fits, info = False, dict(info or {}, error = repr(e))
+            stats["last"] = dict(info or {}, kept_awake = bool(fits))
+        if fits:
+            stats["kept_awake"] += 1
+            try: stats["oom_mark"] = _standby_oom_count()
+            except Exception: stats["oom_mark"] = None
+            self._unsloth_standby_awake = True
+            if not stats["announced"]:
+                stats["announced"] = True
+                print(f"Unsloth: Standby keeps vLLM awake between steps: training fits beside it "
+                      f"(needs about {info['need_gb']:.1f} GB, {info['free_gb']:.1f} GB free). "
+                      f"Set UNSLOTH_VLLM_STANDBY_KEEP_AWAKE=0 to always sleep.")
+            return None
+        if enabled: stats["slept"] += 1
+        self._unsloth_standby_awake = False
+        stats["oom_mark"] = None
+        result = _orig_sleep(self, *args, **kwargs)
+        if s["pending"] is not None:
+            # Measure the training step from after the sleep released the KV and emptied the cache.
+            try:
+                s["pending"] = _standby_pending(s["pending"]["tokens"])
+            except Exception:
+                s["pending"] = None
+        return result
+
+    @functools.wraps(_orig_wake_up)
+    def wake_up(self, *args, **kwargs):
+        s = _standby_state(self)
+        try: _standby_close_measurement(s)
+        except Exception: s["pending"] = None
+        if getattr(self, "_unsloth_standby_awake", False):
+            # Never slept: nothing to map back, and vLLM would only warn that the executor is not sleeping.
+            return True
+        return _orig_wake_up(self, *args, **kwargs)
+
+    for name in ("generate", "chat"):
+        if getattr(LLM, name, None) is not None:
+            setattr(LLM, name, _counting(getattr(LLM, name)))
+    LLM.sleep, LLM.wake_up = sleep, wake_up
+    LLM._unsloth_standby_keep_awake = True
+    logger.info("Unsloth: standby keeps vLLM awake between steps when training fits beside it.")
+pass
+
+
+# device index -> [MemPool, held tensors]: workspaces vLLM's CUDA graphs replay into, never freed.
+_VLLM_CUBLAS_WORKSPACES = {}
+_VLLM_CUBLAS_WORKSPACE_WARNED = set()
+
+
+def _free_pool_blocks(pool, device):
+    blocks = []
+    for segment in torch.cuda.memory._snapshot()["segments"]:
+        if segment.get("device", device.index) != device.index or tuple(segment.get("segment_pool_id", ())) != tuple(pool.id):
+            continue
+        address = segment["address"]
+        small = segment.get("segment_type", "large") == "small"
+        for block in segment["blocks"]:
+            if block["state"] == "inactive": blocks.append((address, block["size"], segment.get("stream", 0), small))
+            address += block["size"]
+    return sorted(blocks, key = lambda x: -x[1])
+pass
+
+
+_SMALL_ALLOCATION = 1 << 20
+
+
+def _hold_pool_blocks(pool, device, streams, use_mem_pool):
+    # A free block is reused only on its own stream, and a small segment only for <=1 MiB requests (the cuBLASLt
+    # workspace lives in one): allocate each block on its stream, in pieces that fit.
+    held, missed = [], 0
+    for address, size, stream, small in _free_pool_blocks(pool, device):
+        stream = streams.get(stream) or torch.cuda.ExternalStream(stream, device = device)
+        with torch.cuda.stream(stream), use_mem_pool(pool, device = device), torch.inference_mode(False):
+            at = address
+            while at < address + size:
+                piece = min(address + size - at, _SMALL_ALLOCATION) if small else size
+                tensor = torch.empty(piece, dtype = torch.uint8, device = device)
+                missed += tensor.data_ptr() != at
+                held.append(tensor)
+                at += piece
+    return held, missed
+pass
+
+
+def _cublas_workspaces_into(pool, device, use_mem_pool):
+    with use_mem_pool(pool, device = device), torch.inference_mode(False):
+        a = torch.ones(16, 64, device = device, dtype = torch.float16)
+        b = torch.ones(64, 32, device = device, dtype = torch.float16)
+        bias = torch.zeros(32, device = device, dtype = torch.float16)
+        torch.mm(a, b)
+        torch.addmm(bias, a, b)
+        del a, b, bias
+pass
+
+
+def _cublas_workspace_cached():
+    # torch >= 2.15 allocates cuBLAS(Lt) workspaces per call unless TORCH_CUBLAS_WORKSPACE_CACHE=1 (pytorch#194311):
+    # a captured call's workspace then lives in the graph's own pool, so there is nothing to hold.
+    if Version(torch_version.split("+")[0]) < Version("2.15.0"): return True
+    return os.environ.get("TORCH_CUBLAS_WORKSPACE_CACHE", "0").strip().lower() in ("1", "true", "yes", "on")
+pass
+
+
+def _capture_holds_workspace(runner):
+    # Dual-batch overlap captures on worker threads with their own handles and streams: left as vLLM ships it.
+    return not getattr(getattr(runner, "parallel_config", None), "use_ubatching", False)
+pass
+
+
+@contextlib.contextmanager
+def _vllm_cublas_workspace_held(enabled = True):
+    """vLLM's CUDA graphs bake in the capture stream's cuBLAS workspace (split-K for decode GEMMs).
+    _cuda_clearCublasWorkspaces (called by Inductor CUDA graph trees) frees it, so replays then write into memory
+    the trainer owns or empty_cache unmapped (illegal address). Allocate it in a private pool and hold it forever."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    MemPool = getattr(torch.cuda, "MemPool", None)
+    use_mem_pool = getattr(torch.cuda, "use_mem_pool", None)
+    clear = getattr(torch._C, "_cuda_clearCublasWorkspaces", None)
+    graphs = getattr(torch.cuda, "graphs", None)
+    CUDAGraph = getattr(graphs, "CUDAGraph", None)
+    original = getattr(CUDAGraph, "capture_begin", None)
+    backend = getattr(torch.cuda, "get_allocator_backend", None)
+    if not enabled or not _cublas_workspace_cached() or not torch.cuda.is_available() or getattr(torch.version, "hip", None) is not None or \
+            MemPool is None or use_mem_pool is None or clear is None or original is None or \
+            getattr(original, "_unsloth_cublas_workspace", False) or \
+            (backend is not None and backend() != "native"):
+        yield False
+        return
+    device = torch.device("cuda", torch.cuda.current_device())
+    try:
+        held = _VLLM_CUBLAS_WORKSPACES.get(device.index)
+        if held is None: held = _VLLM_CUBLAS_WORKSPACES[device.index] = [MemPool(), []]
+    except Exception as error:
+        if device.index not in _VLLM_CUBLAS_WORKSPACE_WARNED:
+            _VLLM_CUBLAS_WORKSPACE_WARNED.add(device.index)
+            logger.info(f"Unsloth: could not pin the cuBLAS workspace for vLLM CUDA graphs ({error!r}).")
+        yield False
+        return
+    pool = held[0]
+    seen = {}
+    owner = threading.get_ident()
+
+    @functools.wraps(original)
+    def capture_begin(self, *args, **kwargs):
+        stream = torch.cuda.current_stream()
+        if threading.get_ident() == owner and stream.device == device and stream.cuda_stream not in seen:
+            try:
+                # Old holds return once a capture runs; graphs replay serially on one stream.
+                if not seen: held[1] = []
+                clear()
+                _cublas_workspaces_into(pool, stream.device, use_mem_pool)
+                seen[stream.cuda_stream] = stream
+            except Exception as error:
+                if device.index not in _VLLM_CUBLAS_WORKSPACE_WARNED:
+                    _VLLM_CUBLAS_WORKSPACE_WARNED.add(device.index)
+                    logger.info(f"Unsloth: could not pin the cuBLAS workspace for vLLM CUDA graphs ({error!r}).")
+        return original(self, *args, **kwargs)
+    capture_begin._unsloth_cublas_workspace = True
+
+    CUDAGraph.capture_begin = capture_begin
+    try:
+        yield True
+    finally:
+        CUDAGraph.capture_begin = original
+        if seen:
+            try:
+                torch.cuda.synchronize(device)
+                clear()
+                with torch.cuda.device(device):
+                    held[1], missed = _hold_pool_blocks(pool, device, seen, use_mem_pool)
+                if missed and device.index not in _VLLM_CUBLAS_WORKSPACE_WARNED:
+                    _VLLM_CUBLAS_WORKSPACE_WARNED.add(device.index)
+                    logger.info(f"Unsloth: {missed} cuBLAS workspace blocks of vLLM CUDA graphs were not held in place.")
+            except Exception as error:
+                if device.index not in _VLLM_CUBLAS_WORKSPACE_WARNED:
+                    _VLLM_CUBLAS_WORKSPACE_WARNED.add(device.index)
+                    logger.info(f"Unsloth: could not hold the cuBLAS workspace of vLLM CUDA graphs ({error!r}).")
 pass
 
 
@@ -1132,7 +1978,7 @@ def patch_vllm_graph_capture():
             gc.collect = original_gc_collect
     pass
 
-    def wrap(load, tag):
+    def wrap(load, tag, gc_cleanup = True):
         try:
             cls, log = load()
             original = cls.capture_model
@@ -1140,11 +1986,20 @@ def patch_vllm_graph_capture():
             if getattr(original, "_unsloth_graph_capture", False): return
             log.info(f"Unsloth: Patching vLLM {tag} graph capture")
 
+            if not gc_cleanup:
+                @wraps(original)
+                def capture_model(self, *args, **kwargs):
+                    with _vllm_cublas_workspace_held(_capture_holds_workspace(self)):
+                        return original(self, *args, **kwargs)
+                capture_model._unsloth_graph_capture = True
+                cls.capture_model = capture_model
+                return
+
             @wraps(original)
             def capture_model(self, *args, **kwargs):
                 log.info(f"Unsloth: Running patched vLLM {tag} `capture_model`.")
                 start_time = time.perf_counter()
-                with suppress_gc_collect():
+                with _vllm_cublas_workspace_held(_capture_holds_workspace(self)), suppress_gc_collect():
                     result = original(self, *args, **kwargs)
                 log.info(
                     f"Unsloth: Patched vLLM {tag} graph capture finished in %.0f secs.",
@@ -1163,11 +2018,26 @@ def patch_vllm_graph_capture():
         from vllm.v1.worker.gpu_model_runner import GPUModelRunner, logger
         return GPUModelRunner, logger
 
+    def load_v2():
+        # Model Runner V2 is not a V1 subclass.
+        from vllm.v1.worker.gpu import model_runner
+        log = getattr(model_runner, "logger", None)
+        if log is None:
+            from vllm.logger import init_logger
+            log = init_logger("vllm.v1.worker.gpu.model_runner")
+        return model_runner.GPUModelRunner, log
+
     def load_v0():
         from vllm.worker.model_runner import GPUModelRunnerBase, logger
         return GPUModelRunnerBase, logger
 
     wrap(load_v1, "v1")
+    try:
+        has_v2 = importlib.util.find_spec("vllm.v1.worker.gpu.model_runner") is not None
+    except (ImportError, ValueError):
+        has_v2 = False
+    if has_v2:
+        wrap(load_v2, "v2", gc_cleanup = False)
     # vLLM v0 is deprecated in vLLM v0.11.0.
     if Version(vllm.__version__) < Version("0.11.0"):
         wrap(load_v0, "v0")
@@ -1217,6 +2087,176 @@ def patch_vllm_processed_logprobs_fast_path():
 pass
 
 
+# GRPO IS correction: temperature-scaled logprobs from before min_p / top_k / top_p, so the trainer skips
+# rebuilding the kept set (+27% to +67% s/step on Qwen3-0.6B).
+# "calls" counts swapped logprobs; "unfiltered" counts steps passed through because no top_k / top_p / min_p was
+# active, where the processed logprobs already are the untruncated ones.
+UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS = {"on": False, "installed": False, "calls": 0, "unfiltered": 0}
+_UNTRUNCATED_CAPTURE = {"on": False, "scaled": None}
+
+
+def patch_vllm_untruncated_logprobs():
+    """Patch vLLM V1/V2 samplers (0.11 to 0.34+) to return pre-truncation log_softmax(logits / T)."""
+    state = UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS
+    if state["installed"]:
+        return True
+    capture = _UNTRUNCATED_CAPTURE
+    installed = False
+    try:
+        from vllm.v1.sample.sampler import Sampler as V1Sampler
+    except Exception:
+        V1Sampler = None
+    if V1Sampler is not None and hasattr(V1Sampler, "apply_temperature") and hasattr(V1Sampler, "sample"):
+        descriptor = V1Sampler.__dict__["apply_temperature"]
+        is_static = isinstance(descriptor, staticmethod)
+        original_temperature = descriptor.__func__ if is_static else descriptor
+        original_sample = V1Sampler.sample
+
+        def v1_unfiltered(sampling_metadata):
+            # No top_k / top_p and min_p as vLLM's only argmax-invariant processor with no request using it: the
+            # processed logprobs are log_softmax(logits / T) already. Anything unknown takes the capture path.
+            if getattr(sampling_metadata, "top_k", True) is not None or getattr(sampling_metadata, "top_p", True) is not None:
+                return False
+            processors = getattr(getattr(sampling_metadata, "logitsprocs", None), "argmax_invariant", None)
+            if processors is None:
+                return False
+            return all(
+                type(processor).__name__ == "MinPLogitsProcessor" and getattr(processor, "min_p_count", 1) == 0
+                for processor in processors
+            )
+
+        # Static from vLLM 0.11.2, instance method on 0.11.0.
+        def apply_temperature(*args, **kwargs):
+            out = original_temperature(*args, **kwargs)
+            if capture["on"]:
+                capture["scaled"] = out.clone()
+            return out
+
+        @functools.wraps(original_sample)
+        def sample(self, logits, sampling_metadata, *args, **kwargs):
+            mode = str(kwargs.get("logprobs_mode_override") or self.logprobs_mode)
+            if not (
+                state["on"] and mode in ("processed_logprobs", "processed_logits")
+                and getattr(sampling_metadata, "max_num_logprobs", None) is not None
+                # Token-specific logprobs (generative scoring) are gathered elsewhere on some versions.
+                and not getattr(sampling_metadata, "logprob_token_ids", None)
+            ):
+                return original_sample(self, logits, sampling_metadata, *args, **kwargs)
+            if v1_unfiltered(sampling_metadata):
+                state["unfiltered"] += 1
+                return original_sample(self, logits, sampling_metadata, *args, **kwargs)
+            capture.update(on = True, scaled = None)
+            try:
+                sampled, processed = original_sample(self, logits, sampling_metadata, *args, **kwargs)
+                scaled = capture["scaled"]
+            finally:
+                capture.update(on = False, scaled = None)
+            if processed is not None and scaled is not None and scaled.shape == processed.shape:
+                processed = torch.log_softmax(scaled, dim = -1) if mode == "processed_logprobs" else scaled
+                state["calls"] += 1
+            return sampled, processed
+
+        V1Sampler.apply_temperature = staticmethod(apply_temperature) if is_static else apply_temperature
+        V1Sampler.sample = sample
+        installed = True
+    try:
+        import vllm.v1.worker.gpu.sample.sampler as v2_sampler
+        from vllm.v1.worker.gpu.sample.states import SamplingStates
+    except Exception:
+        v2_sampler = None
+    score_name = None
+    if v2_sampler is not None:
+        score_name = next(
+            (n for n in ("compute_topk_scores", "compute_topk_logprobs") if hasattr(v2_sampler, n)), None
+        )
+    if score_name is not None and hasattr(SamplingStates, "apply_min_p") and hasattr(v2_sampler, "Sampler"):
+        original_min_p = SamplingStates.apply_min_p
+        original_call = v2_sampler.Sampler.__call__
+        original_score = getattr(v2_sampler, score_name)
+
+        @functools.wraps(original_min_p)
+        def apply_min_p(self, logits, *args, **kwargs):
+            # V2 applies temperature in place just before min_p, then top_k / top_p.
+            if capture["on"]:
+                capture["scaled"] = logits.clone()
+            return original_min_p(self, logits, *args, **kwargs)
+
+        def wants_logprobs(sampler, input_batch):
+            idx = getattr(input_batch, "idx_mapping_np", None)
+            try:
+                if hasattr(sampler, "get_logprobs_dims"):
+                    return sampler.get_logprobs_dims(idx) is not None
+                from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
+                return sampler.sampling_states.max_num_logprobs(idx) != NO_LOGPROBS
+            except Exception:
+                return True
+
+        def v2_unfiltered(sampler, input_batch):
+            # Every request of the batch at vLLM's no-op top_k (vocab_size), top_p (1) and min_p (0).
+            idx = getattr(input_batch, "idx_mapping_np", None)
+            if idx is None:
+                return False
+            try:
+                states = sampler.sampling_states
+                return bool(
+                    (states.min_p.np[idx] == 0.0).all()
+                    and (states.top_p.np[idx] == 1.0).all()
+                    and (states.top_k.np[idx] == states.vocab_size).all()
+                )
+            except Exception:
+                return False
+
+        @functools.wraps(original_call)
+        def __call__(self, *args, **kwargs):
+            input_batch = args[1] if len(args) > 1 else kwargs.get("input_batch")
+            if not (
+                state["on"] and str(getattr(self, "logprobs_mode", "")) in ("processed_logprobs", "processed_logits")
+                and wants_logprobs(self, input_batch)
+            ):
+                return original_call(self, *args, **kwargs)
+            if v2_unfiltered(self, input_batch):
+                state["unfiltered"] += 1
+                return original_call(self, *args, **kwargs)
+            capture.update(on = True, scaled = None)
+            try:
+                return original_call(self, *args, **kwargs)
+            finally:
+                capture.update(on = False, scaled = None)
+
+        @functools.wraps(original_score)
+        def score(logits, *args, **kwargs):
+            scaled = capture["scaled"]
+            if capture["on"] and scaled is not None and scaled.shape == logits.shape:
+                logits = scaled
+                state["calls"] += 1
+            return original_score(logits, *args, **kwargs)
+
+        SamplingStates.apply_min_p = apply_min_p
+        v2_sampler.Sampler.__call__ = __call__
+        setattr(v2_sampler, score_name, score)
+        installed = True
+    state["installed"] = installed
+    return installed
+pass
+
+
+def _vllm_engine_speculative(llm):
+    engine = getattr(llm, "llm_engine", None)
+    config = getattr(engine, "vllm_config", None)
+    return getattr(config, "speculative_config", None) is not None
+pass
+
+
+def set_vllm_untruncated_logprobs(on, llm = None):
+    """Toggle untruncated logprobs; off for speculative engines (rejection sampler uses truncated logits)."""
+    state = UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS
+    on = bool(on) and os.environ.get("UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS", "1") != "0"
+    on = on and not (llm is not None and _vllm_engine_speculative(llm))
+    state["on"] = on and patch_vllm_untruncated_logprobs()
+    return state["on"]
+pass
+
+
 def patch_vllm(debug = True):
     # Disable vLLM multiprocessing so we can access model_executor.
     logger.info(f'Unsloth: Patching vLLM')
@@ -1229,6 +2269,8 @@ def patch_vllm(debug = True):
     patch_vllm_lora_tokenizer()
     patch_vllm_lora_load_tensors()
     patch_vllm_untiled_moe_experts()
+    patch_vllm_transformers_attention_interface()
+    patch_vllm_transformers_backend_class_isolation()
     # Match load_vllm's standby check (UNSLOTH_VLLM_STANDBY != "0") so any truthy value installs the sleep and cache-reset patches, not just "1".
     if os.getenv("UNSLOTH_VLLM_STANDBY", "0") != "0":
         if Version("0.10.0") <= Version(vllm_version) < Version("0.11.0"):
@@ -1246,6 +2288,7 @@ def patch_vllm(debug = True):
         logger.info(f'Unsloth: Patching vLLM to enable standby.')
         patch_vllm_enable_sleep_mode()
         patch_vllm_reset_caches_on_sleep()
+        patch_vllm_standby_keep_awake()
     patch_vllm_graph_capture()
     patch_vllm_processed_logprobs_fast_path()
     global LORA_REQUEST_ID
@@ -1259,8 +2302,7 @@ def vllm_dynamic_quant_supported(
 ) -> bool:
     # All Unsloth Zoo code licensed under LGPLv3
 
-    # Dynamic quants are unsupported when only some modules within a layer are
-    # quantized (not the whole layer).
+    # Dynamic quants are unsupported when only some modules within a layer are quantized.
     if not model_name.lower().endswith("unsloth-bnb-4bit"): return True
     if "quantization_config" not in config: return True
 
@@ -1280,13 +2322,14 @@ def vllm_dynamic_quant_supported(
     find_regex = re.compile(find_regex)
 
     for module in llm_int8_skip_modules:
-        # Could not find parent
         if find_regex.search(module) is None: return False
     return True
 pass
 
 
 def _get_multimodal_engine_args(config, is_vision_model):
+    if is_deepseek_v41_config(config):
+        return deepseek_v41_engine_args(config, is_vision_model)
     # Audio = 0: profiling the Gemma-4 audio tower aborts with Unsloth's compiled audio modules.
     # Other audio models (Gemma3n, Qwen2-Audio) keep vLLM's default audio quota.
     limits = {"image": 1, "video": 0}
@@ -1335,8 +2378,7 @@ def get_vllm_state_dict(
     is_vision_model = False,
     load_in_fp8 = False,
 ):
-    # torchao-quantized state dicts hit "Cannot set version_counter for inference tensor" on aten.t() in inference_mode
-    # (PyTorch bug for tensor subclasses, pytorch/pytorch issue 164872); use no_grad instead.
+    # no_grad for torchao: inference_mode hits a subclass bug (pytorch/pytorch issue 164872).
     if get_quant_type(config) == "torchao" or load_in_fp8:
         ctx_manager = torch.no_grad()
     else:
@@ -1370,6 +2412,51 @@ def _block_scale_grid_matches(weight_shape, scale_shape, block_size):
 pass
 
 
+def _is_vllm_mla_attention(attn):
+    """vLLM's DeepseekV2MLAAttention (DeepSeek-V2 / V3, Kimi, GLM-4.7-Flash, ...): kv_b_proj, no fused qkv_proj."""
+    return attn is not None and hasattr(attn, "kv_b_proj") and not hasattr(attn, "qkv_proj")
+pass
+
+
+def extract_mla_attention(attn, prefix, get_state_dict, state_dict):
+    """Alias one vLLM MLA attention onto HF DeepSeek names as row views. q_lora_rank set: vLLM's fused_qkv_a_proj
+    is [q_a_proj | kv_a_proj_with_mqa]; None: q_proj. W_UK_T / W_UV are derived from kv_b_proj after load."""
+    name = type(attn).__name__
+    mla = getattr(attn, "mla_attn", None)
+    if getattr(attn, "indexer", None) is not None or getattr(mla, "is_sparse", False) \
+        or getattr(getattr(mla, "mla_attn", None), "is_sparse", False):
+        raise NotImplementedError(
+            f"Unsloth: fast_inference = True does not support {name} with a sparse attention indexer "
+            "(DeepSeek-V3.2 / GLM-5 DSA) yet. Load with fast_inference = False."
+        )
+    fused = getattr(attn, "fused_qkv_a_proj", None)
+    if fused is not None:
+        widths = getattr(getattr(fused, "base_layer", fused), "output_sizes", None)
+        if widths is None or len(widths) != 2:
+            raise NotImplementedError(
+                f"Unsloth: fast_inference cannot split {prefix}.fused_qkv_a_proj (output sizes {widths}); "
+                "load with fast_inference = False."
+            )
+        get_state_dict(f"{prefix}.q_a_proj",           0, state_dict, fused)
+        get_state_dict(f"{prefix}.kv_a_proj_with_mqa", 1, state_dict, fused)
+    else:
+        for proj in ("q_a_proj", "kv_a_proj_with_mqa"):
+            if getattr(attn, proj, None) is not None:
+                get_state_dict(f"{prefix}.{proj}", 0, state_dict, getattr(attn, proj), slice_weights = False)
+    has_q_a = fused is not None or getattr(attn, "q_a_proj", None) is not None
+    q_names = ("q_b_proj",) if has_q_a else ("q_proj",)
+    for proj in q_names + ("kv_b_proj", "o_proj"):
+        module = getattr(attn, proj, None)
+        if module is None:
+            raise NotImplementedError(
+                f"Unsloth: fast_inference cannot find {prefix}.{proj} in vLLM's {name}; "
+                "load with fast_inference = False."
+            )
+        get_state_dict(f"{prefix}.{proj}", 0, state_dict, module, slice_weights = False)
+    # q_a_layernorm / kv_a_layernorm come through the layernorm templates.
+pass
+
+
 def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_vision_model = False):
     # All Unsloth Zoo code licensed under LGPLv3
     # Unmerges vLLM modules and returns HF equivalent state_dict
@@ -1397,6 +2484,11 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
     pass
 
     assert(config is not None)
+
+    if is_deepseek_v41_config(config):
+        # Native-name views of vLLM's DeepSeek-V4.1 text model (unsloth_zoo/vllm_deepseek_v41.py)
+        quant_state_dict = get_deepseek_v41_vllm_state_dict(vllm_internals, config)
+        return (quant_state_dict if return_state_dict else None), quant_state_dict
 
     # Read model_type before reassigning config below
     model_type = getattr(config, "model_type", "causal_lm")
@@ -1447,6 +2539,15 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
 
     def get_state_dict(prefix, kk, state_dict, proj, slice_weights=True, slice_index=-1):
         proj = getattr(proj, "base_layer", proj)
+        if getattr(proj, "_unsloth_nvfp4_ct", None) is not None:
+            # NVFP4: vLLM's weight is in its kernel layout; hand out the compressed-tensors tensors kept at load.
+            _nvfp4_ct_state_dict(proj, prefix, kk, slice_weights, state_dict, quant_state_dict)
+            return
+        if "CompressedTensorsW4A4Fp4" in type(getattr(proj, "scheme", None)).__name__:
+            raise NotImplementedError(
+                f"Unsloth: vLLM converted the NVFP4 layer {prefix} without keeping its compressed-tensors "
+                "weights, so training cannot share it. Load it through Unsloth's fast_inference loader."
+            )
         qweight = proj.weight
 
         # Slicing offsets
@@ -1455,6 +2556,15 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
             dim_offsets = np.cumsum([0] + output_sizes)
         else:
             dim_offsets = [0, qweight.shape[0]]
+
+        _fp8_method = getattr(proj, "quant_method", None)
+        if "Fp8" in type(_fp8_method).__name__ and (
+            type(getattr(_fp8_method, "fp8_linear", None)).__name__ in _VLLM_REPACKING_FP8_BLOCK_KERNELS
+            or (not qweight.dtype.is_floating_point and (
+                getattr(_fp8_method, "use_marlin", False) or isinstance(getattr(proj, "weight_block_size", None), (list, tuple))
+            ))
+        ):
+            raise _vllm_fp8_repacked_weight_error(prefix, proj, qweight)
 
         ## FP8 weights (BlockQuantized only for now)
         if qweight.dtype == torch.float8_e4m3fn:
@@ -1608,11 +2718,16 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
         packed = packed_modules_mapping.get(name)
         return isinstance(packed, (list, tuple)) and len(packed) == 1 and packed[0] == name
 
+    # Qwen3.8-Flash-Next: hyper-connections, PLE and the QSA indexer (vllm_qwen4_exp)
+    is_qwen4_exp = is_qwen4_exp_config(config)
+
     # All layers
     skipped_layernorms = []
     for kk in range(len(vllm_text_model.layers)):
         layer = vllm_text_model.layers[kk]
-        if hasattr(layer, "self_attn"):
+        if _is_vllm_mla_attention(getattr(layer, "self_attn", None)):
+            extract_mla_attention(layer.self_attn, f"{vllm_text_model_prefix}.layers.{kk}.self_attn", get_state_dict, state_dict)
+        elif hasattr(layer, "self_attn"):
             prefix = f"{vllm_text_model_prefix}.layers.{kk}.self_attn"
             # vLLM >= 0.30 builds Gemma-4 KV-shared layers with q_proj only.
             qkv_proj = getattr(layer.self_attn, "qkv_proj", None)
@@ -1623,6 +2738,11 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
             use_fused_qkv = _is_fused_module("qkv_proj")
             if qkv_proj is None:
                 get_state_dict(f"{prefix}.q_proj", 0, state_dict, layer.self_attn.q_proj)
+                # Separate q / k / v linears (vLLM Transformers backend); Gemma-4 KV-shared layers have q_proj only.
+                for kv_name in ("k_proj", "v_proj"):
+                    kv_proj = getattr(layer.self_attn, kv_name, None)
+                    if kv_proj is not None and kk not in gemma4_kv_shared_layers:
+                        get_state_dict(f"{prefix}.{kv_name}", 0, state_dict, kv_proj)
             elif use_fused_qkv:
                 # phi3 family keeps qkv fused; splitting causes a size mismatch
                 # when activating the adapter.
@@ -1669,6 +2789,9 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
                 state_dict, quant_state_dict, get_state_dict, config = text_config,
             )
         pass
+
+        if is_qwen4_exp:
+            extract_qwen4_exp_layer(layer, f"{vllm_text_model_prefix}.layers.{kk}", state_dict, quant_state_dict, get_state_dict)
 
         if getattr(layer, "per_layer_input_gate", None) is not None:
             get_state_dict(
@@ -1785,10 +2908,14 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
     if is_vision_model:
         extract_vision_layers(vllm_internals, state_dict, quant_state_dict, get_state_dict)
     # Final norm: model.norm, model.embedding_norm on LFM2, model.norm_f on Nemotron-H
-    norm_name = next(x for x in ("norm", "embedding_norm", "norm_f") if hasattr(vllm_text_model, x))
-    norm_prefix = f"{vllm_text_model_prefix}.{norm_name}.weight"
-    state_dict[norm_prefix] = getattr(vllm_text_model, norm_name).weight.data
-    quant_state_dict[norm_prefix] = state_dict[norm_prefix]
+    if is_qwen4_exp:
+        # No final RMSNorm: the hyper-connection mixer folds the residual streams
+        extract_qwen4_exp_model(vllm_text_model, vllm_text_model_prefix, state_dict, quant_state_dict, get_state_dict)
+    else:
+        norm_name = next(x for x in ("norm", "embedding_norm", "norm_f") if hasattr(vllm_text_model, x))
+        norm_prefix = f"{vllm_text_model_prefix}.{norm_name}.weight"
+        state_dict[norm_prefix] = getattr(vllm_text_model, norm_name).weight.data
+        quant_state_dict[norm_prefix] = state_dict[norm_prefix]
 
     # Gemma4 top-level per-layer-input modules
     for extra_name in ("embed_tokens_per_layer", "per_layer_model_projection", "per_layer_projection_norm"):
@@ -1937,6 +3064,58 @@ def assert_same_state_dict(old_state_dict, new_state_dict):
         raise RuntimeError(f"Unsloth: Failed comparing state_dict with {len(failures)}: {error_message}")
 pass
 
+def _align_mla_softmax_scale(model, config):
+    """Set HF DeepSeek attention to vLLM's YaRN softmax scale qk_head_dim ** -0.5 * mscale(mscale_all_dim) ** 2
+    (DeepSeek's reference too); transformers < 5 DeepseekV2Attention drops the mscale ** 2. Returns modules changed."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    text_config = getattr(config, "text_config", None) or config
+    if getattr(text_config, "model_type", None) not in ("deepseek_v2", "deepseek_v3"): return 0
+    rope = getattr(text_config, "rope_parameters", None) or getattr(text_config, "rope_scaling", None) or {}
+    if not isinstance(rope, dict) or rope.get("rope_type", rope.get("type")) != "yarn": return 0
+    mscale_all_dim = float(rope.get("mscale_all_dim", 0) or 0)
+    factor = float(rope.get("factor", 1) or 1)
+    mscale = 0.1 * mscale_all_dim * math.log(factor) + 1.0 if factor > 1 else 1.0
+    head_dim = getattr(text_config, "qk_nope_head_dim", 0) + getattr(text_config, "qk_rope_head_dim", 0)
+    if not head_dim: return 0
+    want = head_dim ** -0.5 * mscale * mscale
+    changed = 0
+    for module in model.modules():
+        scaling = getattr(module, "scaling", None)
+        if hasattr(module, "kv_b_proj") and isinstance(scaling, float) and not math.isclose(scaling, want, rel_tol = 1e-6):
+            module.scaling = want
+            changed += 1
+    if changed:
+        logger.info(
+            f"Unsloth: set the softmax scale of {changed} DeepSeek attention layers to vLLM's YaRN scale {want:.6g}."
+        )
+    return changed
+pass
+
+
+def _set_per_expert_linears(experts, attr_name, weight, where):
+    """Alias each expert's rows of vLLM's stacked w13 [E, 2I, H] / w2 [E, H, I] onto a ModuleList of HF gated MLPs."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    if weight.dim() != 3 or weight.shape[0] != len(experts) or \
+        not all(hasattr(e, "gate_proj") and hasattr(e, "up_proj") and hasattr(e, "down_proj") for e in experts):
+        raise NotImplementedError(
+            f"Unsloth: fast_inference cannot map vLLM's stacked experts {where} {tuple(weight.shape)} onto "
+            f"{len(experts)} {type(experts[0]).__name__ if len(experts) else 'missing'} experts; "
+            "set fast_inference = False."
+        )
+    for e, expert in enumerate(experts):
+        if attr_name == "gate_up_proj":
+            inter = weight.shape[1] // 2
+            parts = (("gate_proj", weight[e, :inter]), ("up_proj", weight[e, inter:]))
+        else:
+            parts = (("down_proj", weight[e]),)
+        for name, w in parts:
+            layer = torch.nn.Linear(0, 0, bias = False, device = w.device)
+            layer.out_features, layer.in_features = w.shape
+            layer.weight = torch.nn.Parameter(w, requires_grad = False)
+            setattr(expert, name, layer)
+pass
+
+
 def _refresh_placeholder_dims(parent, attr_name, weight):
     # All Unsloth Zoo code licensed under LGPLv3
     if attr_name != "weight" or weight.ndim != 2: return
@@ -2043,8 +3222,10 @@ def _load_gemma4_audio_from_checkpoint(new_model, config, weight_map = None, che
     by_file = {}
     for key in keys: by_file.setdefault(weight_map[key], []).append(key)
     loaded = 0
+    from .safetensors_pread import pread_backend_kwargs
     for file, file_keys in by_file.items():
-        with safe_open(file, framework = "pt") as f:
+        # each tensor is copied once to the model's device: pread where mmap -> GPU is slow
+        with safe_open(file, framework = "pt", device = "cpu", **pread_backend_kwargs()) as f:
             for key in file_keys:
                 old = params.get(key, buffers.get(key))
                 if old is None: continue
@@ -2178,6 +3359,8 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
         return getattr(value, "data", value)
 
     dtype = _shared_weight_dtype(quant_state_dict, dtype)
+    if is_deepseek_v41_config(config):
+        return convert_deepseek_v41_vllm_to_huggingface(quant_state_dict, config, dtype)
     config = _native_config_for_vllm_rebuild(config)
     set_dtype_in_config(config, dtype)
     for subconfig_name in ("text_config", "vision_config", "audio_config"):
@@ -2237,7 +3420,6 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
             kwargs["quant_storage"] = _get_dtype(bnb_config.bnb_4bit_quant_storage)
 
     pass
-    from bitsandbytes.nn.modules import Linear4bit, Params4bit
     from torch.nn.modules import Linear
 
     layernorm_names = [
@@ -2265,6 +3447,7 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
 
     skipped_layernorms = []
     loaded_buffers = []
+    nvfp4_scheme, nvfp4_layers = None, 0
     for kk in range(layer_count):
         for layer_name in layer_names:
             layer_name = layer_name.format(kk = kk)
@@ -2280,6 +3463,12 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
                 is_weight = False
             else:
                 if f"{layer_name}.weight" not in quant_state_dict:
+                    if f"{layer_name}.weight_packed" in quant_state_dict:
+                        if nvfp4_scheme is None:
+                            nvfp4_scheme = _nvfp4_ct_scheme(config)
+                        _set_nvfp4_ct_linear(new_model, layer_name, quant_state_dict, nvfp4_scheme)
+                        nvfp4_layers += 1
+                        continue
                     if "norm" in layer_name:
                         skipped_layernorms.append(layer_name.split(".")[-1])
                     continue
@@ -2310,6 +3499,10 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
                 raw_value = _unwrap_tensor(weight)
                 parent_path, _, attr_name = layer_name_br.rpartition(".")
                 parent = eval(f"new_model.{parent_path}") if parent_path else new_model
+                if isinstance(parent, torch.nn.ModuleList) and attr_name in ("gate_up_proj", "down_proj"):
+                    # transformers < 5 keeps the experts as a ModuleList of gated MLPs
+                    _set_per_expert_linears(parent, attr_name, raw_value, layer_name)
+                    continue
                 if attr_name in getattr(parent, "_buffers", {}):
                     parent._buffers[attr_name] = raw_value
                     loaded_buffers.append((parent, attr_name, raw_value))
@@ -2357,6 +3550,8 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
                     layer.weight_scale_inv = torch.nn.Parameter(fp8_weight_scale, requires_grad = False)
                     layer.quant_method = "fp8"
             elif f"{layer_name}.weight.quant_state" in quant_state_dict:
+                # Only 4-bit weights need bitsandbytes; 16-bit and fp8 loads must work without it installed.
+                from bitsandbytes.nn.modules import Linear4bit, Params4bit
                 quant_state = quant_state_dict[f"{layer_name}.weight.quant_state"]
                 layer = Linear4bit(0, 0, device = get_target_device(), bias = has_bias, compute_dtype = compute_dtype, **kwargs)
                 layer.in_features  = quant_state.shape[1]
@@ -2420,6 +3615,9 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
         quantization_config = quantization_config,
         bnb_config = bnb_config,
     )
+    _align_mla_softmax_scale(new_model, config)
+    if is_qwen4_exp_config(config):
+        install_qwen4_exp_shared_tensors(new_model, quant_state_dict, config)
     if is_vision_model and _is_gemma4_config(config):
         _load_gemma4_audio_from_checkpoint(
             new_model, config,
@@ -2448,6 +3646,8 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
         print(f"Unsloth: Just some info: will skip parsing {list(set(skipped_layernorms))}")
     # patch_model_and_tokenizer reads this: the loader's dtype may differ (see _shared_weight_dtype).
     new_model._unsloth_vllm_dtype = dtype
+    # Unsloth routes these packed layers to its W4A16 NVFP4 kernels (compressed-tensors' own layout).
+    new_model._unsloth_vllm_nvfp4_layers = nvfp4_layers
     return new_model
 pass
 
@@ -2494,8 +3694,7 @@ def vllm_weights_memory_usage(config, load_in_4bit = False, load_in_8bit = False
     except Exception:
         pass
 
-    # Skip entries spell text layers as language_model.model.*, model.language_model.* or model.*; matching is anchored,
-    # so model.layers.0 never matches vision_tower...layers.0.
+    # Skip-entry matching is anchored: model.layers.0 never matches vision_tower...layers.0.
     def _norm(name):
         return "." + ".".join(x for x in name.split(".") if x != "model") + "."
     skip_modules = []
@@ -2678,6 +3877,7 @@ def approximate_vllm_memory_usage(
     parallel_sequences = 64,
     cuda_graph_overhead = True,
     weight_bytes = None,
+    extra_weight_bytes = 0, # e.g. a speculative draft model's weights, inside the same gpu_memory_utilization
     max_num_batched_tokens = 8192, # chunked prefill budget; sliding-window layers keep window + 2x this
 ):
     # All Unsloth Zoo code licensed under LGPLv3
@@ -2710,7 +3910,6 @@ def approximate_vllm_memory_usage(
     q_size  = head_dim * n_heads
     kv_size = head_dim * n_kv_heads
 
-    # Modules
     qkvo = q_size + kv_size + kv_size + q_size
     qkvo = qkvo * hd
     if is_moe:
@@ -2725,7 +3924,6 @@ def approximate_vllm_memory_usage(
     embed_tokens = vocab_size * hd
     lm_head = 0 if getattr(config, "tie_word_embeddings", True) else vocab_size * hd
 
-    # LoRA modules on all QKVO, MLP
     qkvo_A = max_lora_rank * (hd * 3 + q_size) # o_proj reads the attention width
     qkvo_B = max_lora_rank * (q_size + kv_size + kv_size + hd)
     mlp_A  = hd * max_lora_rank * 2 + mlp_size * max_lora_rank
@@ -2752,7 +3950,6 @@ def approximate_vllm_memory_usage(
     # Parameter left in float32
     parameter_lora_elements = lora_elements*4
 
-    # Activation memory - assume bsz=2
     bsz = 2
     # Stays on hidden_size / heads: it sets vLLM's gpu_memory_utilization, and the real head_dim broke long-context loads.
     kv_size_hidden  = hd // n_heads * n_kv_heads
@@ -2778,16 +3975,15 @@ def approximate_vllm_memory_usage(
     elif load_in_8bit: factor = 8/5 # Very vague approximation. Will fix later
     if weight_bytes is None:
         weight_bytes = total_quantizable_elements / factor + total_float16_elements
-    bytes_for_model = weight_bytes + lora_elements
+    bytes_for_model = weight_bytes + lora_elements + int(extra_weight_bytes or 0)
 
     # KV cache size (float16 is 2 bytes. float8 is 1.25 bytes)
     float_bytes = 1.25 if float8_kv_cache else 2
     full_kv_elements, sliding_kv_elements = _kv_cache_elements_per_token(config)
     memory_left_for_kv_cache = free_memory - bytes_for_model
 
-    # CUDA graph overhead: each graph stores activations for one batch size, so it scales with hidden_size and
-    # num_layers (0.15-0.5 GiB for 1B-8B); ~172 graphs with FULL_AND_PIECEWISE and LoRA (51 sizes x 2 lora + 35 x 2
-    # decode).
+    # CUDA graph overhead: each graph's activations scale with hidden_size and num_layers (0.15-0.5
+    # GiB for 1B-8B); ~172 graphs with FULL_AND_PIECEWISE = 51 sizes x 2 lora + 35 x 2 decode.
     if cuda_graph_overhead:
         num_cuda_graphs = 172
         per_graph_estimate = hd * n_layers * 4  # bytes, rough per-graph activation estimate
@@ -2979,7 +4175,6 @@ def vllm_supports_flashinfer(config) -> bool:
         if not matches:
             return False
 
-        # If any guard's allowed set includes FLASHINFER, don't disallow.
         for m in matches:
             body = m.group("body")
             if "FLASHINFER" in body:
@@ -2989,6 +4184,38 @@ def vllm_supports_flashinfer(config) -> bool:
         return True
 
     return not _module_disallows_flashinfer(module)
+pass
+
+
+# FlashInferBackend.get_supported_head_sizes() in vLLM 0.10.2 - 0.12.0; forcing it for other sizes fails init.
+_VLLM_FLASHINFER_HEAD_SIZES = frozenset((64, 128, 256))
+
+
+def _vllm_flashinfer_head_size_ok(config) -> bool:
+    """False if any head size is outside FlashInfer's (e.g. Phi-3 96, MLA); unknown counts as unsupported."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    try:
+        text_config = config.get_text_config() if hasattr(config, "get_text_config") else config
+    except Exception:
+        text_config = config
+    if any(getattr(text_config, k, None) for k in ("kv_lora_rank", "q_lora_rank")):
+        return False  # MLA: vLLM sizes the cache from kv_lora_rank + qk_rope_head_dim
+    sizes = set()
+    # Same order as vLLM 0.11.2 ModelConfig.get_head_size: head_dim, hidden_size_per_head (PLaMo2), then the division.
+    head_dim = getattr(text_config, "head_dim", None) or getattr(text_config, "hidden_size_per_head", None)
+    if getattr(text_config, "model_type", None) == "zamba2":
+        head_dim = getattr(text_config, "attention_head_dim", None) or head_dim
+    if not head_dim:
+        hidden = getattr(text_config, "hidden_size", None)
+        heads = getattr(text_config, "num_attention_heads", None)
+        if not hidden or not heads:
+            return False
+        head_dim = hidden // heads
+    sizes.add(head_dim)
+    global_head_dim = getattr(text_config, "global_head_dim", None)  # Gemma-4 full-attention layers
+    if global_head_dim:
+        sizes.add(global_head_dim)
+    return all(isinstance(x, int) and x in _VLLM_FLASHINFER_HEAD_SIZES for x in sizes)
 pass
 
 
@@ -3053,6 +4280,143 @@ def _get_vllm_online_fp8_quantization(fp8_mode, quantization_methods = None, dev
     return scheme
 
 
+# vLLM block-FP8 linear kernels that rewrite the weight or its scales in place, so training can no longer share them:
+# FP8 Marlin / Humming repack the weight into int32 tiles; DeepGEMM (and FlashInfer's DeepGEMM dispatch) turns the
+# [N / 128, K / 128] scales into its packed per-row layout (Qwen3-0.6B q_proj [4096, 2] on an RTX PRO 6000).
+_VLLM_REPACKING_FP8_BLOCK_KERNELS = (
+    "MarlinFP8ScaledMMLinearKernel", "HummingFP8ScaledMMLinearKernel",
+    "DeepGemmFp8BlockScaledMMKernel", "FlashInferFp8DeepGEMMDynamicBlockScaledKernel",
+)
+# Block-FP8 kernels that keep the checkpoint layout, fastest first, with their --linear-backend name.
+_VLLM_LAYOUT_KEEPING_FP8_BLOCK_BACKENDS = (
+    ("CutlassFp8BlockScaledMMKernel", "cutlass"), ("TritonFp8BlockScaledMMKernel", "triton"),
+)
+
+
+def _vllm_fp8_block_supported_kernels(device_capability = None):
+    """Block-FP8 linear kernels vLLM's automatic selection would consider on this GPU, in its priority order
+    (prioritize_humming, VLLM_DISABLED_KERNELS, then each kernel's is_supported), or None when this vLLM has
+    no such kernel list. vLLM >= 0.29 lists FP8 Marlin ahead of Triton and no longer limits it to GPUs below
+    sm89, so on an L4 (sm89: no CUTLASS block FP8, no DeepGEMM) Marlin wins."""
+    try:
+        import vllm.model_executor.kernels.linear as vllm_linear
+        from vllm.platforms import current_platform
+        import vllm.envs as vllm_envs
+    except Exception:
+        return None
+    kernels = getattr(vllm_linear, "_POSSIBLE_FP8_BLOCK_KERNELS", None)
+    if not isinstance(kernels, dict):
+        return None
+    kernels = list(kernels.get(getattr(current_platform, "_enum", None), []))
+    if device_capability is None:
+        capability = current_platform.get_device_capability()
+        if capability is None:
+            return None
+        device_capability = capability[0] * 10 + capability[1]
+    prioritize_humming = getattr(vllm_linear, "prioritize_humming", None)
+    if prioritize_humming is not None:
+        try:
+            kernels = prioritize_humming(kernels, device_capability)
+        except Exception:
+            pass
+    disabled = getattr(vllm_envs, "VLLM_DISABLED_KERNELS", None) or ()
+    supported = []
+    for kernel in kernels:
+        if kernel.__name__ in disabled:
+            continue
+        try:
+            ok, _ = kernel.is_supported(device_capability)
+        except Exception:
+            continue
+        if ok:
+            supported.append(kernel.__name__)
+    return supported
+
+
+def _vllm_fp8_block_auto_kernel(device_capability = None):
+    """Name of the kernel vLLM's automatic selection gives a block-FP8 linear on this GPU, or None."""
+    supported = _vllm_fp8_block_supported_kernels(device_capability)
+    return supported[0] if supported else None
+
+
+def _kernel_config_get(kernel_config, key):
+    if isinstance(kernel_config, dict):
+        return kernel_config.get(key)
+    return getattr(kernel_config, key, None)
+
+
+def _vllm_fp8_block_share_backend_args(engine_args, good_keys, device_capability = None):
+    """Engine args that keep vLLM's block-FP8 linear weights in their checkpoint layout so training can share them.
+
+    The training model is built from vLLM's own weight tensors. On vLLM >= 0.29 an sm89 GPU runs block FP8 on FP8
+    Marlin, which repacks each weight into int32 tiles in place (Qwen3-0.6B qkv [4096, 1024] float8 -> [64, 16384]
+    int32), and the training forward fails with "mat1 and mat2 shapes cannot be multiplied". Where DeepGEMM is
+    installed (sm90, sm120), it rewrites the block scales into its own layout. This pins the fastest kernel that keeps
+    the layout, CUTLASS block FP8 (sm90+), else Triton (what vLLM <= 0.28 ran on sm89), for block FP8 only. Returns
+    (args to merge, message), or ({}, None) when the automatic pick already keeps the layout or the user chose a
+    linear backend."""
+    supported = _vllm_fp8_block_supported_kernels(device_capability)
+    if not supported or supported[0] not in _VLLM_REPACKING_FP8_BLOCK_KERNELS:
+        return {}, None
+    picked = supported[0]
+    backend = next((name for kernel, name in _VLLM_LAYOUT_KEEPING_FP8_BLOCK_BACKENDS if kernel in supported), None)
+    if backend is None:
+        return {}, None
+    user_kernel_config = engine_args.get("kernel_config")
+    if engine_args.get("linear_backend", "auto") != "auto" or (
+        user_kernel_config is not None and (
+            _kernel_config_get(user_kernel_config, "linear_backend") not in (None, "auto")
+            or (_kernel_config_get(user_kernel_config, "linear_backend_per_quant") or {}).get("fp8_block_w8a8")
+        )
+    ):
+        return {}, None
+    message = (
+        f"Unsloth: vLLM would run block FP8 linears on {picked}, which rewrites the weights training shares, "
+        f"so vLLM uses its {backend} block FP8 kernel instead."
+    )
+    try:
+        from vllm.config import KernelConfig
+        has_per_quant = "linear_backend_per_quant" in (
+            getattr(KernelConfig, "__dataclass_fields__", None) or getattr(KernelConfig, "model_fields", None) or {}
+        )
+    except Exception:
+        has_per_quant = False
+    if has_per_quant and "kernel_config" in good_keys:
+        if user_kernel_config is None:
+            kernel_config = {}
+        elif isinstance(user_kernel_config, dict):
+            kernel_config = dict(user_kernel_config)
+        else:
+            # A KernelConfig object: fill the per-quant override on a copy.
+            import copy
+            kernel_config = copy.deepcopy(user_kernel_config)
+            per_quant = dict(getattr(kernel_config, "linear_backend_per_quant", None) or {})
+            per_quant["fp8_block_w8a8"] = backend
+            kernel_config.linear_backend_per_quant = per_quant
+            return {"kernel_config": kernel_config}, message
+        per_quant = dict(kernel_config.get("linear_backend_per_quant") or {})
+        per_quant["fp8_block_w8a8"] = backend
+        kernel_config["linear_backend_per_quant"] = per_quant
+        return {"kernel_config": kernel_config}, message
+    if "linear_backend" in good_keys:
+        # vLLM 0.29 has no per-quantization override; layer types without a kernel from that backend keep auto.
+        return {"linear_backend": backend}, message
+    return {}, None
+
+
+def _vllm_fp8_repacked_weight_error(prefix, proj, qweight):
+    """A clear error for an FP8 layer whose weight or scales vLLM rewrote for its kernel (FP8 Marlin, DeepGEMM),
+    instead of a shape mismatch deep inside the training forward."""
+    quant_method = getattr(proj, "quant_method", None)
+    kernel = type(getattr(quant_method, "fp8_linear", None)).__name__
+    return RuntimeError(
+        f"Unsloth: vLLM rewrote the FP8 weight of {prefix} for its {kernel} kernel (weight {qweight.dtype} "
+        f"{tuple(qweight.shape)}), so training cannot share it. Use a block FP8 kernel that keeps the checkpoint "
+        "layout with kernel_config = {'linear_backend_per_quant': {'fp8_block_w8a8': 'cutlass'}} on sm90+ or "
+        "'triton' on sm89 (linear_backend = ... on vLLM 0.29), or set fast_inference = False."
+    )
+
+
 def _vllm_online_fp8_moe_ignore(config):
     """`ignore` list for vLLM's native online FP8 on a sparse MoE model, else None.
 
@@ -3066,6 +4430,257 @@ def _vllm_online_fp8_moe_ignore(config):
     if not any(_config_get(text_config, k) for k in ("num_experts", "num_local_experts", "n_routed_experts")):
         return None
     return [r"re:.*\.gate$", r"re:.*\.shared_expert_gate$", r"re:.*\.experts$"]
+pass
+
+
+# Fraction of decoder layers UNSLOTH_FP8_BF16_TAIL=1 keeps 16-bit (humans& NVFP4 RL, LMSYS FP8 RL: last 15%).
+_FP8_BF16_TAIL_DEFAULT_FRAC = 0.15
+
+
+def _fp8_bf16_tail_fraction():
+    """UNSLOTH_FP8_BF16_TAIL: unset / 0 = off, 1 = the last 15% of decoder layers, a float in
+    (0, 1) = that fraction (rounded up to whole layers)."""
+    value = os.environ.get("UNSLOTH_FP8_BF16_TAIL", "0").strip().lower()
+    if value in ("", "0", "0.0", "false", "off", "no"):
+        return 0.0
+    if value in ("1", "true", "on", "yes"):
+        return _FP8_BF16_TAIL_DEFAULT_FRAC
+    try:
+        frac = float(value)
+    except ValueError:
+        frac = -1.0
+    if not 0.0 < frac < 1.0:
+        raise ValueError(
+            f"Unsloth: UNSLOTH_FP8_BF16_TAIL={value!r} must be 0, 1 (the last 15% of decoder layers) "
+            "or a fraction in (0, 1)."
+        )
+    return frac
+pass
+
+
+def _fp8_bf16_tail_layers(config, frac):
+    """Indices of the last ceil(frac * num_hidden_layers) decoder layers."""
+    if frac <= 0:
+        return []
+    text_config = getattr(config, "text_config", None) or config
+    n = _config_get(text_config, "num_hidden_layers")
+    if not isinstance(n, int) or n <= 0:
+        return []
+    k = min(n, math.ceil(frac * n - 1e-9))
+    return list(range(n - k, n))
+pass
+
+
+def _vllm_online_fp8_bf16_tail_ignore(config):
+    """`ignore` entries that keep the last decoder layers and every MoE shared expert 16-bit in
+    vLLM's online FP8 (UNSLOTH_FP8_BF16_TAIL), else []. The trainer binds vLLM's tensors, so the
+    same layers are 16-bit in both the rollout and the training forward."""
+    layers = _fp8_bf16_tail_layers(config, _fp8_bf16_tail_fraction())
+    if not layers:
+        return []
+    joined = "|".join(str(i) for i in layers)
+    # Decoder layers only (model.layers.N / language_model.model.layers.N), never a vision encoder's.
+    ignore = [rf"re:(.*\.)?(model|language_model)\.layers\.({joined})\."]
+    # Qwen2 / 3 MoE shared_expert, DeepSeek / GLM shared_experts; the sigmoid gate is a router already.
+    ignore.append(r"re:.*\.shared_experts?\.")
+    return ignore
+pass
+
+
+# ---- compressed-tensors NVFP4 (nvfp4-pack-quantized) colocated rollouts ---------------------------------
+# The trainer runs NVFP4 checkpoints W4A16 (packed weights, bf16 activations), so vLLM is handed the same
+# checkpoint without its NVFP4 activation quantization: CompressedTensorsW4A4Fp4(use_a16 = True) (Marlin).
+# Marlin repacks the weight into its own layout, so the compressed-tensors bytes are kept on the layer at load
+# and the training model points at those (no second load from disk, no dense copy).
+
+def _ct_quant_dict(config):
+    quant = getattr(config, "quantization_config", None)
+    if quant is None:
+        return None
+    if not isinstance(quant, dict):
+        to_dict = getattr(quant, "to_dict", None)
+        quant = to_dict() if callable(to_dict) else None
+    if not isinstance(quant, dict) or quant.get("quant_method", None) != "compressed-tensors":
+        return None
+    return quant
+pass
+
+
+def _is_ct_nvfp4_args(args):
+    """compressed-tensors QuantizationArgs (dict or object) for NVFP4: float, 4 bit, tensor_group, group 16."""
+    if args is None:
+        return False
+    get = args.get if isinstance(args, dict) else (lambda k, d = None: getattr(args, k, d))
+    value = lambda v: str(getattr(v, "value", v)) if v is not None else None
+    return (
+        value(get("type", None)) == "float"
+        and get("num_bits", None) == 4
+        and get("group_size", None) == 16
+        and value(get("strategy", None)) == "tensor_group"
+        and get("symmetric", True) is not False
+    )
+pass
+
+
+def _ct_nvfp4_groups(config):
+    """{group name: group dict} of the compressed-tensors config groups whose weights are NVFP4."""
+    quant = _ct_quant_dict(config)
+    if quant is None:
+        return {}
+    groups = quant.get("config_groups", None) or {}
+    return {
+        name: group for name, group in groups.items()
+        if isinstance(group, dict) and _is_ct_nvfp4_args(group.get("weights", None))
+    }
+pass
+
+
+def _vllm_nvfp4_a16_quantization_config(config):
+    """The compressed-tensors config with NVFP4 activation quantization dropped, so vLLM builds the W4A16
+    scheme the trainer runs. None when nothing changes or UNSLOTH_VLLM_NVFP4_A16=0 (keep the checkpoint's)."""
+    if os.environ.get("UNSLOTH_VLLM_NVFP4_A16", "1") == "0":
+        return None
+    groups = _ct_nvfp4_groups(config)
+    if not any(_is_ct_nvfp4_args(group.get("input_activations", None)) for group in groups.values()):
+        return None
+    quant = copy.deepcopy(_ct_quant_dict(config))
+    for name in groups:
+        group = quant["config_groups"][name]
+        if _is_ct_nvfp4_args(group.get("input_activations", None)):
+            group["input_activations"] = None
+    return quant
+pass
+
+
+# Set by load_vllm while the engine loads an NVFP4 checkpoint, so only training loads keep the extra copy.
+_UNSLOTH_KEEP_NVFP4_CT_WEIGHTS = False
+# Set while a W4A4 checkpoint loads as W4A16: its input_global_scale tensors still need a place to land.
+_UNSLOTH_NVFP4_DROP_INPUT_SCALES = False
+
+
+def _patch_vllm_nvfp4_keep_compressed_tensors_weights():
+    """Keep each NVFP4 layer's compressed-tensors (weight_packed, weight_scale, weight_global_scale) as
+    `_unsloth_nvfp4_ct` before vLLM converts them to its kernel layout. Returns False if vLLM lacks the scheme."""
+    try:
+        from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a4_nvfp4 import (
+            CompressedTensorsW4A4Fp4,
+        )
+    except Exception:
+        return False
+    original = CompressedTensorsW4A4Fp4.process_weights_after_loading
+    if getattr(original, "_unsloth_keeps_ct_weights", False):
+        return True
+    original_create = CompressedTensorsW4A4Fp4.create_weights
+
+    @functools.wraps(original_create)
+    def create_weights(self, layer, output_partition_sizes, *args, **kwargs):
+        result = original_create(self, layer, output_partition_sizes, *args, **kwargs)
+        if _UNSLOTH_NVFP4_DROP_INPUT_SCALES and getattr(self, "use_a16", False) and not hasattr(layer, "input_global_scale"):
+            # The W4A16 scheme registers no input_global_scale, yet the W4A4 checkpoint has one per layer.
+            from vllm.model_executor.parameter import PerTensorScaleParameter
+            weight_loader = kwargs.get("weight_loader", args[2] if len(args) > 2 else None)
+            layer.register_parameter("input_global_scale", PerTensorScaleParameter(
+                data = torch.empty(len(output_partition_sizes), dtype = torch.float32), weight_loader = weight_loader,
+            ))
+            layer._unsloth_drop_input_global_scale = True
+        return result
+
+    @functools.wraps(original)
+    def process_weights_after_loading(self, layer):
+        if getattr(layer, "_unsloth_drop_input_global_scale", False):
+            del layer.input_global_scale
+            layer._unsloth_drop_input_global_scale = False
+        keep = None
+        if _UNSLOTH_KEEP_NVFP4_CT_WEIGHTS:
+            # Copies: a kernel may swizzle or repack its tensors in place. weight_global_scale is still the
+            # per-partition compressed-tensors value here (vLLM inverts it below).
+            keep = tuple(
+                getattr(layer, name).data.clone()
+                for name in ("weight_packed", "weight_scale", "weight_global_scale")
+            )
+        result = original(self, layer)
+        if keep is not None:
+            layer._unsloth_nvfp4_ct = keep
+        return result
+
+    process_weights_after_loading._unsloth_keeps_ct_weights = True
+    CompressedTensorsW4A4Fp4.create_weights = create_weights
+    CompressedTensorsW4A4Fp4.process_weights_after_loading = process_weights_after_loading
+    return True
+pass
+
+
+def _nvfp4_ct_state_dict(proj, prefix, kk, slice_weights, state_dict, quant_state_dict):
+    """compressed-tensors tensors of one HF projection out of a vLLM NVFP4 layer (views of the kept copy)."""
+    packed, scale, global_scale = proj._unsloth_nvfp4_ct
+    output_sizes = getattr(proj, "output_sizes", None)
+    if slice_weights and output_sizes is not None:
+        offsets = np.cumsum([0] + list(output_sizes))
+        lo, hi = int(offsets[kk]), int(offsets[kk + 1])
+    else:
+        lo, hi = 0, packed.shape[0]
+    # One global scale per fused partition (q, k, v / gate, up); a single-partition layer has one.
+    g = kk if (slice_weights and global_scale.numel() > 1) else 0
+    tensors = {
+        ".weight_packed": packed[lo:hi],
+        ".weight_scale": scale[lo:hi],
+        ".weight_global_scale": global_scale.reshape(-1)[g : g + 1],
+    }
+    bias = getattr(proj, "bias", None)
+    if bias is not None:
+        tensors[".bias"] = bias[lo:hi] if slice_weights else bias
+    for suffix, tensor in tensors.items():
+        state_dict[prefix + suffix] = tensor
+        quant_state_dict[prefix + suffix] = tensor
+pass
+
+
+def _nvfp4_ct_scheme(config):
+    """The checkpoint's NVFP4 QuantizationScheme, attached to rebuilt layers so Unsloth's W4A16 route runs."""
+    groups = _ct_nvfp4_groups(config)
+    if not groups:
+        return None
+    group = dict(next(iter(groups.values())))
+    try:
+        from compressed_tensors.quantization import QuantizationScheme
+        fields = getattr(QuantizationScheme, "model_fields", {}) or {}
+        return QuantizationScheme(**{k: v for k, v in group.items() if not fields or k in fields})
+    except Exception:
+        from types import SimpleNamespace
+        weights = group.get("weights", None) or {}
+        return SimpleNamespace(
+            targets = group.get("targets", None),
+            weights = SimpleNamespace(**weights),
+            input_activations = group.get("input_activations", None),
+            output_activations = group.get("output_activations", None),
+            format = group.get("format", None),
+        )
+pass
+
+
+def _set_nvfp4_ct_linear(new_model, layer_name, quant_state_dict, scheme):
+    """Rebuild one NVFP4 projection as compressed-tensors leaves it: an nn.Linear without `weight`, holding
+    weight_packed / weight_scale / weight_global_scale (the vLLM-side tensors, not copies)."""
+    packed = quant_state_dict[f"{layer_name}.weight_packed"]
+    bias = quant_state_dict.get(f"{layer_name}.bias", None)
+    layer = torch.nn.Linear(0, 0, bias = bias is not None, device = "meta")
+    del layer._parameters["weight"]
+    layer.in_features = packed.shape[1] * 2
+    layer.out_features = packed.shape[0]
+    for name in ("weight_packed", "weight_scale", "weight_global_scale"):
+        value = getattr(quant_state_dict[f"{layer_name}.{name}"], "data", quant_state_dict[f"{layer_name}.{name}"])
+        layer.register_parameter(name, torch.nn.Parameter(value, requires_grad = False))
+    if bias is not None:
+        layer.bias = torch.nn.Parameter(getattr(bias, "data", bias), requires_grad = False)
+    layer.quantization_scheme = scheme
+    try:
+        from compressed_tensors.quantization import QuantizationStatus
+        layer.quantization_status = QuantizationStatus.COMPRESSED
+    except Exception:
+        from types import SimpleNamespace
+        layer.quantization_status = SimpleNamespace(value = "compressed")
+    parent_name, _, attr = layer_name.rpartition(".")
+    setattr(new_model.get_submodule(parent_name) if parent_name else new_model, attr, layer)
 pass
 
 
@@ -3133,8 +4748,7 @@ def _install_vllm_decompose_size_nodes_fix():
         return s
 
     def _replace_size_in_args(args, node, dims):
-        # Recursively replace `node` in args: top-level and tuple/list positions expand to per-dim values (view(x, size)
-        # becomes view(x, d0, d1, ...)); slice bounds get one scalar dim.
+        # `node` expands per-dim in args, tuples and lists; slice bounds get one scalar dim.
         result = []
         for arg in args:
             if isinstance(arg, fx.Node) and arg is node:
@@ -3201,8 +4815,7 @@ def _install_vllm_decompose_size_nodes_fix():
                             f"got {type(dim_val)} for dim {i} of '{node.name}'"
                         )
 
-            # Worklist rewires size-tuple consumers (x.size()[:-1] becomes a derived tuple); getitem leaves are erased
-            # at once, tuple nodes last in reverse push order so children go first.
+            # Worklist: erase getitem leaves now, tuple nodes last so children go first.
             worklist = [(node, dims)]
             to_erase = []
             while worklist:
@@ -3215,18 +4828,15 @@ def _install_vllm_decompose_size_nodes_fix():
                         and user.args[0] is n
                     ):
                         index = user.args[1]
-                        # size()[i] -> dims[i] (plain ints included).
                         if isinstance(index, int):
                             user.replace_all_uses_with(ds[index])
                             graph.graph.erase_node(user)
                             continue
-                        # size()[start:stop] -> derived tuple; process on its turn.
                         if isinstance(index, slice):
                             worklist.append((user, ds[index]))
                             continue
 
-                    # Everything else rewires args (size nodes nested in slices, tuples and lists expand per-dim) and
-                    # kwargs; a kwarg whose value is the size node takes the full dims tuple.
+                    # Size nodes in args expand per-dim; size-node kwargs take full dims tuple.
                     user.args = tuple(_replace_size_in_args(user.args, n, ds))
                     if user.kwargs:
                         user.kwargs = {
@@ -3304,9 +4914,8 @@ def _multiarch_linker_dirs() -> "Tuple[str, ...]":
     )
 
 
-# Fallback when ld --verbose cannot run; deliberately generous since a nonexistent dir costs nothing but a missing one
-# costs FlashInfer; multiarch dirs come first, as on the most common CUDA platform they are the only place the driver's
-# unversioned libcuda.so appears.
+# Fallback if ld --verbose fails: generous: a missing dir costs FlashInfer, an extra one nothing;
+# multiarch first: on the most common CUDA platform they alone hold unversioned libcuda.so.
 _FALLBACK_LINKER_DIRS = _multiarch_linker_dirs() + (
     "/usr/lib",
     "/lib",
@@ -3418,9 +5027,7 @@ def _can_link_libcuda() -> bool:
     return any(os.path.exists(os.path.join(d, "libcuda.so")) for d in search)
 
 def _clear_flashinfer_env_on_hip():
-    # AMD ROCm: FlashInfer needs the CUDA nvcc compiler and never applies; forced FlashInfer env vars are removed even
-    # if the package is absent, so vLLM falls back to the default backend; returns True on HIP or NPU so the caller
-    # skips CUDA FlashInfer setup.
+    # ROCm/NPU: no FlashInfer; clears forced env vars even without package; True skips setup.
     if not is_hip() and DEVICE_TYPE != "npu":
         return False
     _fi_forced = False
@@ -3440,13 +5047,33 @@ _UNSLOTH_FLASHINFER_ABSENT = object()
 # What `_block_flashinfer_import` evicted from sys.modules, keyed by module name.
 _UNSLOTH_BLOCKED_FLASHINFER_MODULES = {}
 
-# Set by the pre-flight, read when engine args are built: the sys.modules block misses the EngineCore child, which vLLM
-# forces to spawn once CUDA is initialised (Unsloth always has that, so the child starts empty); VLLM_ATTENTION_BACKEND
-# was removed in 0.13.0, leaving the pickled engine arg.
+# Set by the pre-flight, read at engine-arg build: sys.modules block misses the EngineCore child
+# (spawned after CUDA init); VLLM_ATTENTION_BACKEND, removed in 0.13.0, stays in the pickled arg.
 _UNSLOTH_FLASHINFER_UNUSABLE = False
-# Count of built engines still needing the process-wide FlashInfer block; a failed load or dry run must not lift it
-# while a live engine still lazily imports FlashInfer at run time.
+# Engines still importing FlashInfer lazily; a failed load or dry run must not lift the block.
 _UNSLOTH_FLASHINFER_BLOCK_OWNERS = 0
+
+
+def _reset_vllm_flashinfer_probes():
+    """Drop vLLM's cached FlashInfer probes so they see the current block state.
+
+    vllm/utils/flashinfer.py wraps has_flashinfer() in functools.cache and calls it at
+    import time (`if has_flashinfer():` at module level), which happens long before the
+    block below, since Unsloth imports vLLM first. On a host whose nvcc is on PATH but
+    whose ninja or libcuda.so is missing, that cached True survives the block, so
+    kernel_warmup() still takes `has_flashinfer() and has_device_capability(90)` on
+    sm90+ and runs the unguarded `from flashinfer.autotuner import ...`, which the
+    None entry turns into `No module named 'flashinfer.autotuner'`.
+    """
+    fi_utils = sys.modules.get("vllm.utils.flashinfer")
+    if fi_utils is None: return
+    try:
+        for _value in list(vars(fi_utils).values()):
+            if getattr(_value, "__module__", None) != fi_utils.__name__: continue
+            _cache_clear = getattr(_value, "cache_clear", None)
+            if callable(_cache_clear): _cache_clear()
+    except Exception:
+        pass
 
 
 def _block_flashinfer_import():
@@ -3468,6 +5095,7 @@ def _block_flashinfer_import():
         sys.modules["flashinfer"] = None
     except Exception:
         pass
+    _reset_vllm_flashinfer_probes()
 
 
 def _config_uses_mla(config) -> bool:
@@ -3530,6 +5158,7 @@ def _unblock_flashinfer_import():
         _UNSLOTH_BLOCKED_FLASHINFER_MODULES.clear()
     except Exception:
         pass
+    _reset_vllm_flashinfer_probes()
 
 
 # Allocator config env vars: PYTORCH_CUDA_ALLOC_CONF (legacy NVIDIA), PYTORCH_HIP_ALLOC_CONF (legacy AMD/ROCm),
@@ -3540,15 +5169,9 @@ _ALLOC_CONF_ENV_VARS = (
     "PYTORCH_ALLOC_CONF",
 )
 
-# CuMemAllocator (standby / sleep mode) refuses to start when the caching
-# allocator runs with expandable segments. Both our patched __init__ and the
-# upstream vLLM one raise a deterministic AssertionError; match either wording.
-# This is a configuration failure, never an out of memory condition.
-#
-# The phrases are full ones on purpose. Torch's genuine OOM message *also*
-# mentions expandable segments ("... try setting
-# PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation"), so
-# a bare "expandable_segments" test would mislabel real OOMs the other way.
+# CuMemAllocator (standby / sleep mode) refuses to start with expandable segments: both patched and
+# upstream raise a deterministic AssertionError, a configuration failure, never OOM; match the full
+# phrases, since real OOM text also mentions expandable_segments.
 _EXPANDABLE_SEGMENTS_MARKERS = (
     # unsloth_zoo.vllm_utils.patch_vllm_enable_sleep_mode
     "not supported with expandable segments",
@@ -3694,6 +5317,11 @@ def _patch_vllm_replayssm_gdn():
     return _widen_vllm_replayssm_capability(GDN_REPLAYSSM_ARCHITECTURES)
 
 
+def _normalize_speculative_keys(config):
+    # Same as vLLM create_speculative_config: dashes become underscores; a later spelling wins.
+    return {str(key).replace("-", "_"): value for key, value in config.items()}
+
+
 def _vllm_suffix_decoding_config():
     # UNSLOTH_VLLM_SUFFIX_DECODING=1, or a JSON object of extra speculative_config keys
     # (e.g. {"num_speculative_tokens": 16}). None when unset; raises when vLLM cannot run it.
@@ -3711,31 +5339,361 @@ def _vllm_suffix_decoding_config():
     elif value.lower() not in ("1", "true", "on", "yes"):
         raise ValueError(f"Unsloth: UNSLOTH_VLLM_SUFFIX_DECODING={value!r} must be 1 or a JSON object.")
 
-    installed = globals().get("vllm_version", "not installed")
+    _check_vllm_suffix_decoding("unset UNSLOTH_VLLM_SUFFIX_DECODING")
+    return {**_normalize_speculative_keys(extra), "method": "suffix"}
+
+
+def _vllm_speculative_methods():
+    # Every method name vLLM's SpeculativeMethod Literal lists (it nests Literals); None when this vLLM has none.
     try:
         from typing import get_args
         from vllm.config.speculative import SpeculativeMethod
-        supported = "suffix" in get_args(SpeculativeMethod)
     except Exception:
-        supported = False
-    if not supported:
+        return None
+    methods, stack = set(), [SpeculativeMethod]
+    while stack:
+        for arg in get_args(stack.pop()):
+            if isinstance(arg, str): methods.add(arg)
+            else: stack.append(arg)
+    return frozenset(methods) or None
+
+
+def _vllm_release():
+    try:
+        return tuple(Version(str(globals().get("vllm_version"))).release[:2])
+    except Exception:
+        return None
+
+
+def _check_vllm_suffix_decoding(how_to_turn_off):
+    installed = globals().get("vllm_version", "not installed")
+    methods = _vllm_speculative_methods()
+    if methods is None or "suffix" not in methods:
         raise RuntimeError(
             f"Unsloth: suffix decoding needs vLLM >= 0.11.1 (speculative method 'suffix'), but found "
-            f"vLLM {installed}. Upgrade vLLM or unset UNSLOTH_VLLM_SUFFIX_DECODING."
+            f"vLLM {installed}. Upgrade vLLM or {how_to_turn_off}."
         )
-    if importlib.util.find_spec("arctic_inference") is None:
+    # vLLM 0.34 ships its own suffix decoding; 0.11.1 to 0.33 run Arctic Inference's.
+    release = _vllm_release()
+    if (release is None or release < (0, 34)) and importlib.util.find_spec("arctic_inference") is None:
         raise RuntimeError(
-            "Unsloth: suffix decoding needs the Arctic Inference package. Install it with "
-            "`pip install arctic-inference` (vLLM suggests arctic-inference==0.1.1), or unset "
-            "UNSLOTH_VLLM_SUFFIX_DECODING."
+            "Unsloth: suffix decoding needs the Arctic Inference package on this vLLM. Install it with "
+            "`pip install arctic-inference` (vLLM suggests arctic-inference==0.1.1), or "
+            f"{how_to_turn_off}."
         )
-    return {**extra, "method": "suffix"}
+
+
+_SPECULATIVE_CONFIG_ENV = "UNSLOTH_VLLM_SPECULATIVE_CONFIG"
+
+# Methods verified lossless with LoRA rollouts here: the target verifies every draft token, so samples follow the
+# target distribution. Others (medusa, mlp_speculator, dflash, dspark, ngram_gpu, custom_class, plugin speculators)
+# are refused rather than passed on unverified.
+_SUPPORTED_SPECULATIVE_METHODS = frozenset(("eagle", "eagle3", "mtp", "ngram", "draft_model", "suffix"))
+# synthetic' and 'fly' accept tokens the target rejects, so GRPO logprobs mismatch samples.
+_LOSSLESS_REJECTION_SAMPLE_METHODS = frozenset(("standard", "block"))
+
+
+def _vllm_speculative_config(speculative_config = None, training = True):
+    # load_vllm(speculative_config = {...}), else UNSLOTH_VLLM_SPECULATIVE_CONFIG (a JSON object), else
+    # UNSLOTH_VLLM_SUFFIX_DECODING. Returns a dict for vLLM's speculative_config or None; raises on a value vLLM cannot run.
+    source = "speculative_config"
+    if speculative_config is False:
+        return None
+    if speculative_config is None:
+        value = os.environ.get(_SPECULATIVE_CONFIG_ENV, "").strip()
+        if value.lower() in ("", "0", "false", "off", "no", "none"):
+            return _vllm_suffix_decoding_config()
+        source, speculative_config = _SPECULATIVE_CONFIG_ENV, value
+    how_to_turn_off = f"unset {_SPECULATIVE_CONFIG_ENV}" if source == _SPECULATIVE_CONFIG_ENV \
+        else "drop speculative_config"
+    if isinstance(speculative_config, str):
+        try:
+            speculative_config = json.loads(speculative_config)
+        except ValueError as error:
+            raise ValueError(f"Unsloth: {source} is not valid JSON: {error}")
+    if not isinstance(speculative_config, dict):
+        raise ValueError(
+            f"Unsloth: {source} must be a dict (or a JSON object), such as "
+            '{"method": "ngram", "num_speculative_tokens": 4, "prompt_lookup_max": 4} or '
+            '{"method": "eagle3", "model": "<draft repo>", "num_speculative_tokens": 3}.'
+        )
+    config = _normalize_speculative_keys(speculative_config)
+    method = config.get("method", None)
+    supported = sorted(_SUPPORTED_SPECULATIVE_METHODS)
+    if method is None:
+        # vLLM would infer the method from the draft name (incl. a Python proposer path); make it explicit instead.
+        raise ValueError(f"Unsloth: {source} needs an explicit 'method', one of {supported}.")
+    if not isinstance(method, str):
+        raise ValueError(f"Unsloth: {source} 'method' must be a string, one of {supported}; got {method!r}.")
+    if method not in _SUPPORTED_SPECULATIVE_METHODS:
+        hint = " Use 'mtp'." if method.endswith("_mtp") else ""
+        raise ValueError(
+            f"Unsloth: {source} method {method!r} is not supported for Unsloth rollouts; use one of {supported}.{hint}"
+        )
+    installed = _vllm_speculative_methods()
+    if installed is not None and method not in installed:
+        raise ValueError(
+            f"Unsloth: {source} method {method!r} is not one this vLLM "
+            f"({globals().get('vllm_version', 'not installed')}) knows: {sorted(installed)}."
+        )
+    for key in ("model", "revision"):
+        if config.get(key, None) is not None and not isinstance(config[key], str):
+            raise ValueError(f"Unsloth: {source} '{key}' must be a string; got {config[key]!r}.")
+    if method in ("eagle", "eagle3", "draft_model") and not config.get("model", None):
+        raise ValueError(f"Unsloth: {source} method {method!r} needs the draft checkpoint as 'model'.")
+    verifier = config.get("rejection_sample_method", "standard")
+    if training and verifier not in _LOSSLESS_REJECTION_SAMPLE_METHODS:
+        raise ValueError(
+            f"Unsloth: {source} rejection_sample_method={verifier!r} is lossy: it emits draft tokens the target "
+            "would reject, so RL rollouts would not follow the target's logprobs. Use 'standard' (default) or 'block'."
+        )
+    if os.environ.get("UNSLOTH_VLLM_SUFFIX_DECODING", "").strip().lower() not in ("", "0", "false", "off", "no"):
+        print(f"Unsloth: {source} is set, so UNSLOTH_VLLM_SUFFIX_DECODING is ignored.")
+    if method == "suffix":
+        _check_vllm_suffix_decoding(how_to_turn_off)
+    return config
+
+
+_SECRET_KEY_PATTERN = re.compile(r"secret|token|passw|credential|api_?key|access_?key|auth|private", re.IGNORECASE)
+
+
+def _redact_speculative_config(value, key = None):
+    # Copy safe to print: values under credential-like keys (e.g. a tensorizer s3_secret_access_key) become '***'.
+    if key is not None and _SECRET_KEY_PATTERN.search(str(key)) and key != "num_speculative_tokens":
+        return "***"
+    if isinstance(value, dict):
+        return {k: _redact_speculative_config(v, k) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_redact_speculative_config(v) for v in value)
+    if hasattr(value, "__dataclass_fields__"):
+        return _redact_speculative_config(
+            {f: getattr(value, f, None) for f in value.__dataclass_fields__}
+        )
+    return value
+
+
+def _speculative_config_has_secret(value, key = None):
+    if key is not None and _SECRET_KEY_PATTERN.search(str(key)) and key != "num_speculative_tokens":
+        return value is not None
+    if isinstance(value, dict):
+        return any(_speculative_config_has_secret(v, k) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_speculative_config_has_secret(v) for v in value)
+    if hasattr(value, "__dataclass_fields__"):
+        return any(_speculative_config_has_secret(getattr(value, f, None), f) for f in value.__dataclass_fields__)
+    return False
+
+
+def _patch_vllm_log_non_default_args():
+    # vLLM redacts only top-level api_key/hf_token; nested speculative_config secrets leak.
+    try:
+        import vllm.entrypoints.llm as llm_module
+    except Exception:
+        return False
+    original = getattr(llm_module, "log_non_default_args", None)
+    if original is None: return False
+    if getattr(original, "_unsloth_redacts_speculative", False): return True
+
+    @functools.wraps(original)
+    def log_non_default_args(args, *a, **k):
+        spec = getattr(args, "speculative_config", None)
+        if spec is not None and _speculative_config_has_secret(spec):
+            try:
+                args = copy.copy(args)
+                args.speculative_config = _redact_speculative_config(spec)
+            except Exception:
+                return None
+        return original(args, *a, **k)
+
+    log_non_default_args._unsloth_redacts_speculative = True
+    llm_module.log_non_default_args = log_non_default_args
+    return True
+
+
+# Methods MRV2 refuses per release (vllm/config/vllm.py); 0.34 dropped V1, so V2 runs the rest.
+_MRV2_UNSUPPORTED_BY_RELEASE = (
+    ((0, 31), frozenset(("ngram", "ngram_gpu", "suffix", "medusa", "mlp_speculator", "custom_class"))),
+    ((0, 32), frozenset(("suffix", "medusa", "mlp_speculator", "custom_class"))),
+    ((0, 33), frozenset(("suffix", "custom_class"))),
+    ((0, 34), frozenset()),
+)
+_MRV2_UNSUPPORTED_BEFORE_0_31 = frozenset((
+    "ngram", "ngram_gpu", "draft_model", "suffix", "medusa", "mlp_speculator", "custom_class",
+))
+
+
+def _mrv2_unsupported_speculative_methods(release = None):
+    release = _vllm_release() if release is None else tuple(release)
+    if release is None: return _MRV2_UNSUPPORTED_BY_RELEASE[0][1]
+    if release < (0, 31): return _MRV2_UNSUPPORTED_BEFORE_0_31
+    unsupported = _MRV2_UNSUPPORTED_BY_RELEASE[0][1]
+    for since, methods in _MRV2_UNSUPPORTED_BY_RELEASE:
+        if release >= since: unsupported = methods
+    return unsupported
+
+
+def _speculative_method(speculative_config):
+    if isinstance(speculative_config, dict): return speculative_config.get("method", None)
+    return getattr(speculative_config, "method", None)
+
+
+# Methods whose 'model' is a separate checkpoint vLLM loads beside the target.
+_SPECULATIVE_DRAFT_METHODS = frozenset(("draft_model", "eagle", "eagle3", "mtp"))
+_NOT_FOR_INFERENCE_WEIGHTS = frozenset(("training_args.bin", "optimizer.bin", "optimizer.pt", "scheduler.pt", "scaler.pt"))
+
+
+def _select_draft_weight_files(files, load_format = "auto", index = None):
+    # Returns GiB of DefaultModelLoader's root-level files: consolidated*.safetensors under 'auto'
+    # if present, else first *.safetensors/*.bin/*.pt; None if unsized or non-default format.
+    import fnmatch
+    files = [(n, b) for n, b in files if "/" not in n and "\\" not in n]
+    if load_format in (None, "auto"):
+        load_format = "mistral" if any(fnmatch.fnmatchcase(n, "consolidated*.safetensors") for n, _ in files) else "hf"
+    patterns = {
+        "hf": ("*.safetensors", "*.bin", "*.pt"),
+        "safetensors": ("*.safetensors",),
+        "mistral": ("consolidated*.safetensors",),
+        "pt": ("*.pt",),
+    }.get(load_format)
+    if patterns is None: return None
+    for pattern in patterns:
+        chosen = [(n, b) for n, b in files if fnmatch.fnmatchcase(n, pattern)]
+        if not chosen: continue
+        if pattern.endswith(".safetensors"):
+            if index is not None:
+                chosen = [(n, b) for n, b in chosen if n in index]
+        else:
+            chosen = [(n, b) for n, b in chosen if n not in _NOT_FOR_INFERENCE_WEIGHTS]
+        if not chosen or any(b is None for _, b in chosen): return None
+        return sum(b for _, b in chosen) / (1024 ** 3)
+    return None
+
+
+def _speculative_draft_load_format(speculative_config):
+    load = speculative_config.get("draft_load_config", None)
+    if isinstance(load, dict): return load.get("load_format", "auto")
+    return getattr(load, "load_format", "auto") if load is not None else "auto"
+
+
+_HUB_REPO_ID = re.compile(r"^[A-Za-z0-9][\w.-]*(/[\w.-]+)?$")
+
+
+def _same_checkpoint(draft, target):
+    # The same checkpoint by path (realpath, trailing slash), or a repo id and the local Hub snapshot it resolved to.
+    draft, target = str(draft), str(target)
+    if draft == target: return True
+    if os.path.exists(draft) and os.path.exists(target):
+        return os.path.realpath(draft) == os.path.realpath(target)
+    for repo, path in ((draft, target), (target, draft)):
+        if _HUB_REPO_ID.match(repo) and "/" in repo and os.path.isdir(path):
+            if ("models--" + repo.replace("/", "--")) in os.path.realpath(path).split(os.sep):
+                return True
+    return False
+
+
+def _speculative_draft_gb(speculative_config, target_model_name, target_revision = None):
+    # Draft GiB beside the target: 0 for ngram/suffix and in-target MTP; None if unsized.
+    method = speculative_config.get("method", None)
+    draft = speculative_config.get("model", None)
+    if method not in _SPECULATIVE_DRAFT_METHODS: return 0.0
+    if method == "mtp" and (not draft or (
+        _same_checkpoint(draft, target_model_name)
+        and speculative_config.get("revision", None) in (None, target_revision)
+    )):
+        return 0.0
+    if not draft or not isinstance(draft, str): return None
+    load_format = _speculative_draft_load_format(speculative_config)
+    index_name = "consolidated.safetensors.index.json" if load_format == "mistral" else "model.safetensors.index.json"
+    if not os.path.isdir(draft) and not _HUB_REPO_ID.match(draft):
+        return None  # a path that does not exist here: never sent to the Hub as a repo id
+    try:
+        if os.path.isdir(draft):
+            files = []
+            with os.scandir(draft) as entries:
+                for e in entries:
+                    try:
+                        if e.is_file(): files.append((e.name, e.stat().st_size))
+                    except OSError:
+                        continue  # a dangling symlink is not a weight vLLM can load
+            index = None
+            for name in (index_name, "consolidated.safetensors.index.json"):
+                path = os.path.join(draft, name)
+                if os.path.isfile(path):
+                    with open(path, "r", encoding = "utf-8") as f:
+                        index = set(json.load(f).get("weight_map", {}).values())
+                    break
+        else:
+            from huggingface_hub import HfApi
+            revision = speculative_config.get("revision", None)
+            info = HfApi().model_info(draft, revision = revision, files_metadata = True)
+            files = [(s.rfilename, s.size) for s in (info.siblings or [])]
+            index = None
+            names = {n for n, _ in files}
+            for name in (index_name, "consolidated.safetensors.index.json"):
+                if name in names and sum(n.endswith(".safetensors") for n in names) > 1:
+                    from huggingface_hub import hf_hub_download
+                    with open(hf_hub_download(draft, name, revision = revision), "r", encoding = "utf-8") as f:
+                        index = set(json.load(f).get("weight_map", {}).values())
+                    break
+    except Exception:
+        return None
+    return _select_draft_weight_files(files, load_format, index)
+
+
+def _routing_replay_will_drop_speculation(config, speculative_config, enable_prefix_caching = True):
+    # Before the memory estimate: True when _routing_replay_model_runner will drop this speculation (routing replay on
+    # an MoE model needs Model Runner V2 on vLLM 0.31+), so the draft is never charged. Mirrors its replay_off exits.
+    if speculative_config is None: return False
+    try:
+        from .routing_replay import routing_replay_requested, _config_is_moe, _vllm_at_least
+        if not (routing_replay_requested() and _config_is_moe(config) and _vllm_at_least(0, 31)): return False
+    except Exception:
+        return False
+    if enable_prefix_caching is False: return False
+    value = os.environ.get("VLLM_USE_V2_MODEL_RUNNER", None)
+    try:
+        forced = None if value is None else bool(int(value.strip()))
+    except ValueError:
+        forced = None
+    if forced is False and not _UNSLOTH_SET_V1_RUNNER: return False
+    if forced is not True and is_hip():
+        default_v1 = _vllm_rocm_default_v1_architectures()
+        if any(a in default_v1 for a in (getattr(config, "architectures", None) or ())): return False
+    return _speculative_method(speculative_config) in _mrv2_unsupported_speculative_methods()
+
+
+def _resolve_speculative_depth(engine_args, args_cls):
+    # num_speculative_tokens as vLLM resolves it (a draft config's n_predict, suffix's tree depth default), filled in
+    # before the LoRA lookahead fit so the fit and the memory retry use the depth vLLM will check.
+    spec = engine_args.get("speculative_config", None)
+    if not isinstance(spec, dict) or spec.get("num_speculative_tokens", None) is not None: return spec
+    good_keys = inspect.signature(args_cls).parameters
+    try:
+        from vllm.config import ParallelConfig
+        probe = args_cls(**{k: v for k, v in engine_args.items() if k in good_keys and k != "speculative_config"},
+                         speculative_config = dict(spec))
+        parallel = ParallelConfig(
+            tensor_parallel_size = probe.tensor_parallel_size,
+            pipeline_parallel_size = probe.pipeline_parallel_size,
+        )
+        resolved = probe.create_speculative_config(probe.create_model_config(), parallel)
+        k = int(resolved.num_speculative_tokens)
+    except Exception as error:
+        raise ValueError(
+            f"Unsloth: could not work out num_speculative_tokens for speculative method {spec.get('method')!r} "
+            f"the way vLLM does ({type(error).__name__}: {str(error)[:300]}). Pass num_speculative_tokens explicitly."
+        )
+    spec = {**spec, "num_speculative_tokens": k}
+    engine_args["speculative_config"] = spec
+    return spec
 
 
 def _speculation_lookahead(speculative_config):
-    # Tokens proposed per step (k), defaulting to suffix_decoding_max_tree_depth (24); None for a malformed value so vLLM's own validation names it.
+    # Tokens proposed per step (k); suffix defaults to suffix_decoding_max_tree_depth (24). None for a malformed or unset value so vLLM's own validation names it.
     k = speculative_config.get("num_speculative_tokens")
     if k is None:
+        # Other methods take k from the draft's config (MTP / EAGLE n_predict), which only vLLM reads.
+        if speculative_config.get("method", None) != "suffix": return None
         k = speculative_config.get("suffix_decoding_max_tree_depth", 24)
     if isinstance(k, bool):
         return None
@@ -3846,15 +5804,14 @@ def suppress_vllm_padded_vocab(llm, padded_ids, speculative = False):
         return True
 
     if speculative:
-        # SamplingParams._validate_spec_decode rejects any logit_bias under speculative decoding (vLLM 0.29), so biasing
-        # would fail every request; older V1 only warns and drops it.
+        # vLLM 0.29 rejects logit_bias under spec decoding; older V1 only warns and drops it.
         if _mask_in_model():
             return _record()
-        print(
-            "Unsloth: vLLM does not support logit_bias with speculative decoding, so this padded "
-            "vocabulary's alignment rows stay sampleable."
+        raise RuntimeError(
+            "Unsloth: vLLM does not support logit_bias with speculative decoding, and this engine's model could not "
+            "be patched to mask the padded vocabulary rows, so they would stay sampleable. Drop speculative_config "
+            "(or UNSLOTH_VLLM_SUFFIX_DECODING) for this model."
         )
-        return llm
     try:
         # Model Runner V2 refuses a request with more logit_bias entries than this.
         from vllm.v1.worker.gpu.sample.logit_bias import MAX_NUM_LOGIT_BIAS_TOKENS as max_bias
@@ -3885,8 +5842,7 @@ def suppress_vllm_padded_vocab(llm, padded_ids, speculative = False):
         params.logit_bias = merged
         request.sampling_params = params
 
-    # Every request reaches the engine core via client add_request / add_request_async (incl. LLM.generate, n > 1
-    # children, streaming chunks), so biasing there covers all once per request.
+    # Every request reaches add_request / add_request_async, so biasing there covers all once.
     client = getattr(engine, "engine_core", None)
     v1 = client is not None and any(
         getattr(client, name, None) is not None for name in ("add_request", "add_request_async")
@@ -3973,8 +5929,29 @@ def _warn_padded_vocab_for_serve(config):
 pass
 
 
+def _fp32_lm_head_mode():
+    # "on" (=1), "off" (=0), or "auto" (unset): the colocated GRPO default, which follows the trainer scorers.
+    value = os.environ.get("UNSLOTH_VLLM_FP32_LM_HEAD", "").strip().lower()
+    if value in ("1", "true", "on", "yes"):
+        return "on"
+    if value in ("0", "false", "off", "no"):
+        return "off"
+    return "auto"
+
+
 def _fp32_lm_head_requested():
-    return os.environ.get("UNSLOTH_VLLM_FP32_LM_HEAD", "0").strip().lower() in ("1", "true", "on", "yes")
+    return _fp32_lm_head_mode() == "on"
+
+
+def _trainer_fp32_lm_head_default():
+    # The trainer scorers read the flag once, at import, as a def-time default: the rollout head follows it, so an
+    # fp32 head is only requested where old / new logps project in fp32 too (CUDA, not ROCm, fp32 fused logits).
+    try:
+        from unsloth_zoo.rl_replacements import chunked_hidden_states_selective_log_softmax as scorer
+        params = inspect.signature(scorer).parameters
+        return any(name in params and params[name].default is True for name in ("fp32_lm_head", "fp32_lm_head_cuda"))
+    except Exception:
+        return False
 
 
 def _vllm_supports_fp32_lm_head():
@@ -3991,7 +5968,8 @@ def _patch_vllm_fp32_lm_head_excluded_quant():
     # vLLM 0.26.0 - 0.28.x only accept UnquantizedEmbeddingMethod for a head_dtype override, but a
     # quant config that excludes lm_head (ModelOpt FP8 / NVFP4) hands out UnquantizedLinearMethod,
     # so _apply_head raises although the weight is plain. Backport the 0.29.0 guard: swap in an
-    # UnquantizedEmbeddingMethod for that one call. Only reached with UNSLOTH_VLLM_FP32_LM_HEAD=1.
+    # UnquantizedEmbeddingMethod for that one call. A truly quantized head (GGUF, AWQ / GPTQ lm_head)
+    # cannot run in fp32, and every vLLM raises for it: project it in the model dtype instead, once noted.
     try:
         from vllm.model_executor.layers.logits_processor import LogitsProcessor
         from vllm.model_executor.layers.linear import UnquantizedLinearMethod
@@ -4002,19 +5980,24 @@ def _patch_vllm_fp32_lm_head_excluded_quant():
     if original is None or getattr(original, "_unsloth_excluded_quant_patched", False):
         return False
     code = getattr(original, "__code__", None)
-    if code is None or "UnquantizedLinearMethod" in code.co_names:
-        # vLLM >= 0.29.0 already accepts both.
-        return False
+    # vLLM >= 0.29.0 already accepts both.
+    backport = code is not None and "UnquantizedLinearMethod" not in code.co_names
     embedding_method = UnquantizedEmbeddingMethod()
+    noted = []
 
     def _apply_head(self, lm_head, hidden_states, embedding_bias):
         quant_method = getattr(lm_head, "quant_method", None)
-        if (
-            getattr(self, "head_dtype", None) is not None
-            and self.head_dtype != hidden_states.dtype
-            and isinstance(quant_method, UnquantizedLinearMethod)
-            and not isinstance(quant_method, UnquantizedEmbeddingMethod)
-        ):
+        if getattr(self, "head_dtype", None) is None or self.head_dtype == hidden_states.dtype:
+            return original(self, lm_head, hidden_states, embedding_bias)
+        if not isinstance(quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)):
+            if not noted:
+                noted.append(True)
+                print(
+                    f"Unsloth: the lm_head is quantized ({type(quant_method).__name__}), so vLLM keeps "
+                    f"rollout logits in {hidden_states.dtype} instead of an fp32 lm_head."
+                )
+            return quant_method.apply(lm_head, hidden_states, bias = embedding_bias)
+        if backport and not isinstance(quant_method, UnquantizedEmbeddingMethod):
             lm_head.quant_method = embedding_method
             try:
                 return original(self, lm_head, hidden_states, embedding_bias)
@@ -4029,10 +6012,21 @@ def _patch_vllm_fp32_lm_head_excluded_quant():
 
 
 def _vllm_fp32_lm_head_overrides(training):
-    # Raises rather than half-applying: the trainer reads the same flag, and only both sides in fp32 pays off.
-    if not training or not _fp32_lm_head_requested():
+    # Explicit =1 raises rather than half-applying: the trainer reads the same flag, and only both sides in
+    # fp32 pays off. Unset (auto) requests it only where it holds on both sides and is silent otherwise.
+    mode = _fp32_lm_head_mode()
+    if not training or mode == "off":
         return {}
-    if not _vllm_supports_fp32_lm_head():
+    if mode == "auto":
+        if not _trainer_fp32_lm_head_default() or not _vllm_supports_fp32_lm_head():
+            return {}
+        try:
+            from vllm.platforms import current_platform
+            if not current_platform.is_cuda():
+                return {}
+        except Exception:
+            return {}
+    elif not _vllm_supports_fp32_lm_head():
         raise RuntimeError(
             f"Unsloth: UNSLOTH_VLLM_FP32_LM_HEAD=1 needs vLLM >= 0.26.0 for an fp32 lm_head, "
             f"but found vLLM {vllm_version}. Upgrade vLLM or unset UNSLOTH_VLLM_FP32_LM_HEAD."
@@ -4042,18 +6036,20 @@ def _vllm_fp32_lm_head_overrides(training):
 
 
 def _warn_fp32_lm_head_set_late():
-    # Trainer logprob projectors read UNSLOTH_VLLM_FP32_LM_HEAD as a def-time default (a Dynamo constant); a flag set
-    # after import unsloth reaches vLLM only, so old and new logps disagree.
+    # Trainer reads UNSLOTH_VLLM_FP32_LM_HEAD at def time; setting it late makes logps differ.
     rl = sys.modules.get("unsloth_zoo.rl_replacements")
     if rl is None:
         return False
     stale = []
     for name in ("chunked_hidden_states_selective_log_softmax", "chunked_hidden_states_selective_log_softmax_recompute"):
         try:
-            default = inspect.signature(getattr(rl, name)).parameters["fp32_lm_head"].default
+            params = inspect.signature(getattr(rl, name)).parameters
+            default = params["fp32_lm_head"].default
         except Exception:
             continue
-        if default is False:
+        # The unset default already projects a CUDA head in fp32.
+        cuda_default = params["fp32_lm_head_cuda"].default if "fp32_lm_head_cuda" in params else False
+        if default is False and cuda_default is not True:
             stale.append(name)
     if stale:
         print(
@@ -4091,6 +6087,23 @@ def _vllm_gdn_reads_ssm_dtype():
         return "mamba_ssm_cache_dtype" in inspect.signature(fn).parameters
     except Exception:
         return False
+
+
+def _vllm_colocated_cache_args(engine_arg_keys, enable_prefix_caching):
+    """KV cache args for an in-process (colocated) engine; only keys this vLLM has.
+
+    enable_extensible_kv_cache=False: vLLM >= 0.34's cap on torch's allocator survives sleep, so the
+    trainer cannot reuse memory freed by UNSLOTH_VLLM_STANDBY.
+    prefix_cache_retention_interval=None: vLLM >= 0.29's default 0 stops sliding-window / Mamba / GDN
+    groups reusing the previous multi-turn completion. The deprecated env var still wins.
+    """
+    args = {}
+    if "enable_extensible_kv_cache" in engine_arg_keys:
+        args["enable_extensible_kv_cache"] = False
+    if (enable_prefix_caching and "prefix_cache_retention_interval" in engine_arg_keys
+            and "VLLM_PREFIX_CACHE_RETENTION_INTERVAL" not in os.environ):
+        args["prefix_cache_retention_interval"] = None
+    return args
 
 
 def _vllm_mamba_ssm_cache_dtype_args(config, engine_arg_keys, training, choices = None, gdn_reads_ssm = None):
@@ -4132,7 +6145,6 @@ def _vllm_mamba_ssm_cache_dtype_args(config, engine_arg_keys, training, choices 
 
 
 def _vllm_replayssm_mode():
-    # "auto" (unset), "on" or "off".
     value = os.environ.get("UNSLOTH_VLLM_REPLAYSSM", "").strip().lower()
     if value in ("0", "false", "off", "no"):
         return "off"
@@ -4142,7 +6154,6 @@ def _vllm_replayssm_mode():
 
 
 def _vllm_replayssm_skip_reason(config, engine_arg_keys, device_type):
-    # None when ReplaySSM should be requested, else why it is not.
     model_type = getattr(getattr(config, "text_config", None) or config, "model_type", None)
     if model_type not in _REPLAYSSM_MODEL_TYPES:
         return f"model type {model_type!r} has no ReplaySSM support in vLLM"
@@ -4168,10 +6179,6 @@ def _vllm_disable_envs_cache():
         pass
 
 
-# Speculative methods vLLM 0.31 MRV2 cannot run (_get_v2_model_runner_unsupported_features).
-_MRV2_UNSUPPORTED_SPECULATIVE_METHODS = frozenset((
-    "ngram", "ngram_gpu", "suffix", "medusa", "mlp_speculator", "custom_class",
-))
 
 # vLLM 0.31 ROCM_DEFAULT_MRV1_ARCHITECTURES: V1 on ROCm when the runner is unset; gone in 0.32 (#56360).
 _ROCM_DEFAULT_MRV1_ARCHITECTURES = frozenset((
@@ -4249,9 +6256,8 @@ def _routing_replay_model_runner(engine_args, config = None):
         print("Unsloth: routing replay needs vLLM Model Runner V2; dropping the V1 runner an earlier ReplaySSM load set.")
         action = "restored_v2"
     speculative_config = engine_args.get("speculative_config", None)
-    method = speculative_config.get("method", None) if isinstance(speculative_config, dict) \
-        else getattr(speculative_config, "method", None)
-    if method in _MRV2_UNSUPPORTED_SPECULATIVE_METHODS:
+    method = _speculative_method(speculative_config)
+    if speculative_config is not None and method in _mrv2_unsupported_speculative_methods():
         engine_args.pop("speculative_config", None)
         what = "suffix decoding" if method == "suffix" else f"speculative method {method!r}"
         print(
@@ -4259,12 +6265,19 @@ def _routing_replay_model_runner(engine_args, config = None):
             f"routing replay ({ROUTING_REPLAY_ENV}=1) needs V2 on this vLLM."
         )
         action = action or "speculation_off"
+    elif isinstance(speculative_config, dict) and speculative_config.get("enable_adaptive_verification", False):
+        # vLLM refuses routed-expert capture with adaptive verification (_verify_aux_output_compatibility).
+        engine_args["speculative_config"] = {**speculative_config, "enable_adaptive_verification": False}
+        warnings.warn(
+            f"Unsloth: routing replay ({ROUTING_REPLAY_ENV}=1) turns off adaptive speculative verification, "
+            "which vLLM cannot combine with routed-expert capture.",
+            stacklevel = 2,
+        )
     return action
 
 
 def _is_vllm_replayssm_refusal(error_text):
-    # vLLM config validation refuses the combination (e.g. forced Model Runner V2); with speculative decoding, vLLM 0.29
-    # turns ReplaySSM into RecoverSSM, which only Kimi KDA supports.
+    # vLLM 0.29 with speculation turns ReplaySSM into RecoverSSM; only Kimi KDA supports it.
     error_text = str(error_text).lower()
     return "replayssm" in error_text or "recoverssm" in error_text
 
@@ -4278,17 +6291,15 @@ def _is_memory_profiling_race_error(error_text):
 def _is_out_of_memory_error(error_text):
     # A real out of memory condition, as opposed to any text that merely contains alloc or the word memory.
     error_text = str(error_text).lower()
-    # The more specific phrase decides: race text wins over OOM text, and OOM wins over the expandable segments clash
-    # since torch's OOM text only suggests expandable segments; 'Error in memory profiling' can only mean the race,
-    # whatever arithmetic it quotes.
+    # Race text wins over OOM text, and OOM wins over the expandable segments clash (torch's OOM
+    # text only suggests it); 'Error in memory profiling' can only mean the race.
     if _is_memory_profiling_race_error(error_text):
         return False
     return any(marker in error_text for marker in _OUT_OF_MEMORY_MARKERS)
 
 
 def _is_expandable_segments_error(error_text):
-    # Standby mode with expandable_segments:True is a config clash, not an OOM; a real OOM wins because torch's OOM text
-    # suggests expandable segments, so it must not be routed to the config message.
+    # Standby with expandable_segments:True is a config clash; OOM text names it, so OOM wins.
     error_text = str(error_text).lower()
     if _is_out_of_memory_error(error_text):
         return False
@@ -4303,9 +6314,8 @@ def _expandable_segments_env_vars():
 
 
 def _expandable_segments_standby_message(error):
-    # torch reads the allocator config once (at import on 2.10+, else first allocation), so clearing the env var would
-    # not turn expandable segments off; existing segments stay expandable, silencing the guard trades an assertion for a
-    # crash (pytorch/pytorch issue 147851); set it before import unsloth.
+    # torch reads the allocator config at import (2.10+) or first allocation, so set the env var
+    # before import unsloth; silencing the guard risks a crash (pytorch/pytorch issue 147851).
     offenders = _expandable_segments_env_vars()
     if len(offenders) == 0:
         # Not visible in this process (child process env, or already cleared), so all three are named rather than guessed.
@@ -4330,8 +6340,7 @@ def _expandable_segments_standby_message(error):
 
 
 def _memory_profiling_race_message(error, trials = 0, unsloth_vllm_standby = False):
-    # Deliberately no OOM advice: free VRAM went up, so there was no shortage; a smaller model, 4bit weights or lower
-    # gpu_memory_utilization change nothing about an assert comparing two free-memory snapshots.
+    # Free VRAM rose: no shortage or OOM advice; an assert compares two free-memory snapshots.
     attempts = ""
     if trials > 1:
         attempts = f"Unsloth already tried loading {trials} times.\n"
@@ -4407,6 +6416,22 @@ def _release_failed_vllm_engine(snapshot):
 pass
 
 
+def _vllm_cascade_attn_needs_disable(vllm_version, major_version):
+    """Never returns a force-on: an explicit False would undo vLLM >= 0.18's disabled default."""
+    return major_version < 9 and Version(str(vllm_version)) < Version("0.11.1")
+
+
+def _score_centering_k():
+    # UNSLOTH_GRPO_SCORE_CENTERING=k: the GRPO rollouts return the sampler's top-k head.
+    try:
+        from .score_centering import score_centering_top_k
+        return score_centering_top_k()
+    except ValueError:
+        raise
+    except Exception:
+        return 0
+
+
 def load_vllm(
     model_name             : str   = "unsloth/Llama-3.2-3B-Instruct-unsloth-bnb-4bit",
     config                 = None,
@@ -4435,6 +6460,7 @@ def load_vllm(
     fp8_mode               : Optional[str] = None,
     max_num_batched_tokens : Optional[int] = None, # chunked prefill budget. None = pick from free memory
     rope_scaling           : Optional[dict] = None, # caller's RoPE scaling, e.g. YaRN past the native window
+    speculative_config     : Optional[dict] = None, # vLLM speculative_config, e.g. {"method": "ngram", "num_speculative_tokens": 4}
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     # Create vLLM instance
@@ -4454,6 +6480,7 @@ def load_vllm(
         )
 
     global _UNSLOTH_FLASHINFER_UNUSABLE, _UNSLOTH_FLASHINFER_BLOCK_OWNERS, _UNSLOTH_SET_V1_RUNNER
+    global _UNSLOTH_KEEP_NVFP4_CT_WEIGHTS, _UNSLOTH_NVFP4_DROP_INPUT_SCALES
     _UNSLOTH_FLASHINFER_UNUSABLE = False
 
     unsloth_vllm_standby = unsloth_vllm_standby or (os.getenv("UNSLOTH_VLLM_STANDBY", "0") != "0")
@@ -4529,7 +6556,7 @@ def load_vllm(
             gpu_memory_utilization = standby_target_gpu_util
 
     if DEVICE_TYPE == "cuda":
-        major_version, minor_version = torch.cuda.get_device_capability()
+        major_version, minor_version = torch.cuda.get_device_capability(get_target_device())
         if major_version < 7: raise NotImplementedError(
             f"Unsloth: Your GPU is too old for vLLM! vLLM needs compute capability 7.0 or higher, "\
             f"but your GPU has {major_version}.{minor_version}. "\
@@ -4556,11 +6583,12 @@ def load_vllm(
         model_name.lower().endswith("-bnb-4bit") or (quant_method == "bitsandbytes")
 
     # vLLM absent is a different failure with its own message, so say nothing here.
-    if use_bitsandbytes and _vllm_bnb is None and importlib.util.find_spec("vllm"):
+    if use_bitsandbytes and _vllm_bnb is None and importlib.util.find_spec("vllm") and not _ensure_vllm_bnb():
         raise RuntimeError(
-            "Unsloth: vLLM >= 0.28 moved bitsandbytes out of tree. "
-            "Install it with `pip install vllm-bnb-plugin` to use "
+            "Unsloth: vLLM >= 0.28 moved bitsandbytes out of tree into vllm-bnb-plugin. "
+            "Install it with `pip install vllm-bnb-plugin==0.0.3` to use "
             "load_in_4bit with fast_inference."
+            + (f" Details: {_vllm_bnb_error}" if _vllm_bnb_error else "")
         )
 
     if _is_gemma4_config(config):
@@ -4570,17 +6598,26 @@ def load_vllm(
             patch_gemma4_vllm_k_eq_v_support()
     if enable_lora:
         patch_vllm_stacked_moe_lora(config)
+    if is_qwen4_exp_config(config):
+        patch_vllm_qwen4_exp(config, enable_lora = enable_lora)
 
     is_fp8 = "fp8" in model_name.lower() or (quant_method in ("fp8", "fbgemm_fp8"))
 
     if is_fp8 and DEVICE_TYPE == "cuda":
-        major_version, minor_version = torch.cuda.get_device_capability()
+        major_version, minor_version = torch.cuda.get_device_capability(get_target_device())
         if major_version == 10:
             # DeepGEMM is generally slower than triton for vLLM here.
             # https://x.com/TheZachMueller/status/2024619480580510117?s=20
             os.environ['VLLM_USE_DEEP_GEMM'] = '0'
 
     assert not (use_bitsandbytes and is_fp8), f'`load_in_4bit` and `load_in_8bit` should be set to false for loading FP8 quantized models with fast inference'
+
+    dsv41_refusal = deepseek_v41_fast_inference_refusal(config, load_in_4bit = use_bitsandbytes)
+    if dsv41_refusal is not None and training:
+        raise NotImplementedError(
+            f"Unsloth: fast_inference = True cannot share DeepSeek-V4.1 with vLLM: {dsv41_refusal}. "
+            "Load a 16-bit (BF16) copy with load_in_4bit = False, or set fast_inference = False."
+        )
 
     fp8_moe = fp8_moe_checkpoint_scheme(config)
     if fp8_moe is not None:
@@ -4594,6 +6631,42 @@ def load_vllm(
                 "[128, 128], dynamic activations). Load the 16-bit (BF16) checkpoint, or set "
                 "fast_inference = False."
             )
+
+    # return_args callers (SyntheticDataKit's `vllm serve`) turn every value into a CLI flag with
+    # str(), and vLLM parses --speculative-config as JSON, so a dict there kills the server.
+    if return_args and (speculative_config not in (None, False) or os.environ.get(_SPECULATIVE_CONFIG_ENV, "").strip()):
+        print("Unsloth: speculative_config is not passed on with return_args = True; give it to `vllm serve` directly.")
+    user_speculative_config = None if return_args else _vllm_speculative_config(speculative_config, training = training)
+    # Routing replay drops speculation Model Runner V2 cannot run; decide that before the draft is charged below.
+    if _routing_replay_will_drop_speculation(config, user_speculative_config, enable_prefix_caching) \
+            and not (use_async or use_engine):
+        method = _speculative_method(user_speculative_config)
+        what = "suffix decoding" if method == "suffix" else f"speculative method {method!r}"
+        print(
+            f"Unsloth: {what} is off for this engine: vLLM Model Runner V2 does not run it, and "
+            "routing replay (UNSLOTH_ROUTING_REPLAY=1) needs V2 on this vLLM."
+        )
+        user_speculative_config = None
+    if user_speculative_config is not None and (use_async or use_engine) and _padded_vocab_ids(config):
+        # Padded vocabulary rows are masked inside the in-process model under speculation (vLLM rejects logit_bias
+        # there); an async / engine-core-process vLLM has no model to patch, so they would stay sampleable.
+        raise ValueError(
+            "Unsloth: speculative decoding with an async vLLM engine cannot mask this model's padded vocabulary "
+            "rows. Use the synchronous engine (use_async = False) or drop speculative_config."
+        )
+
+    # A draft model's weights live inside the same gpu_memory_utilization: count them with the target's weights so the
+    # KV cache estimate, max_num_seqs and the context-length fit all see them; vLLM's own profile then sizes the real
+    # KV cache with both models loaded.
+    draft_gb = 0.0
+    if user_speculative_config is not None:
+        draft_gb = _speculative_draft_gb(user_speculative_config, model_name)
+        if draft_gb is None:
+            print(
+                "Unsloth: could not size the speculative draft model, so its weights are not taken out of the "
+                "KV cache estimate; lower gpu_memory_utilization if vLLM runs out of memory."
+            )
+            draft_gb = 0.0
 
     requested_max_num_batched_tokens = max_num_batched_tokens
     max_num_batched_tokens, approx_max_num_seqs, \
@@ -4612,6 +6685,7 @@ def load_vllm(
         weight_bytes = vllm_weights_memory_usage(
             config, load_in_4bit = use_bitsandbytes, load_in_8bit = is_fp8,
         ),
+        extra_weight_bytes = int(draft_gb * (1024 ** 3)),
         # Sliding layers hold the prefill budget past their window: max(8192, max_seq_length) for vision models.
         max_num_batched_tokens = max(
             8192,
@@ -4619,6 +6693,12 @@ def load_vllm(
             int(requested_max_num_batched_tokens or 0),
         ),
     )
+
+    if draft_gb > 0:
+        print(
+            f"Unsloth: speculative draft weights take {draft_gb:.2f} GB, leaving about "
+            f"{memory_left_for_kv_cache_gb:.2f} GB for vLLM's KV cache."
+        )
 
     # Pre-flight warning: if KV cache headroom is very low with standby mode,
     # warn before LLM() is called (which may crash unrecoverably).
@@ -4764,19 +6844,31 @@ def load_vllm(
                         print(f"Unsloth: `{model_name} does not support `VLLM_ATTENTION_BACKEND==FLASHINFER`. Will disable")
                     if "VLLM_ATTENTION_BACKEND" in os.environ:
                         del os.environ["VLLM_ATTENTION_BACKEND"]
-                elif os.environ.get("VLLM_ATTENTION_BACKEND", "") != "":
-                    pass
+                elif os.environ.get("VLLM_ATTENTION_BACKEND", "") not in (
+                    "", os.environ.get("_UNSLOTH_AUTO_VLLM_ATTENTION_BACKEND", ""),
+                ):
+                    pass  # The user's choice (a value an earlier Unsloth load set is re-decided below)
+                elif not _vllm_flashinfer_head_size_ok(config):
+                    # Left unset: vLLM picks a fitting backend. Drop a FLASHINFER an earlier load in this process set.
+                    if os.environ.get("_UNSLOTH_AUTO_VLLM_ATTENTION_BACKEND", "") != "":
+                        os.environ.pop("VLLM_ATTENTION_BACKEND", None)
+                        os.environ.pop("_UNSLOTH_AUTO_VLLM_ATTENTION_BACKEND", None)
                 elif not use_bitsandbytes and major_version >= 8:
                     # Allowed: FLASHINFER, TORCH_SDPA, FLASH_ATTN, XFORMERS, ROCM_FLASH
                     os.environ["VLLM_ATTENTION_BACKEND"] = "FLASHINFER"
+                    os.environ["_UNSLOTH_AUTO_VLLM_ATTENTION_BACKEND"] = "FLASHINFER"
                 elif Version(vllm_version) >= Version("0.11.0"):
                     # On 0.11.0, Flashinfer also works!
                     os.environ["VLLM_ATTENTION_BACKEND"] = "FLASHINFER"
+                    os.environ["_UNSLOTH_AUTO_VLLM_ATTENTION_BACKEND"] = "FLASHINFER"
 
                 # Flashinfer sampler maybe makes it somewhat faster on newer GPUs
                 # Tesla T4 is 280 tok/s vs 330 tok/s
                 if major_version >= 8:
                     os.environ["VLLM_USE_FLASHINFER_SAMPLER"] = "1"
+                elif Version(vllm_version) >= Version("0.21.0"):
+                    # vLLM 0.21+ defaults it on where supported; forcing it raises on sm_75 from 0.24.
+                    os.environ.pop("VLLM_USE_FLASHINFER_SAMPLER", None)
                 elif Version(vllm_version) >= Version("0.11.0"):
                     # On 0.11.0, Flashinfer also works!
                     os.environ["VLLM_USE_FLASHINFER_SAMPLER"] = "1"
@@ -4793,7 +6885,7 @@ def load_vllm(
         # Prefix Caching fails for V100, Titan X CUDA Compute Capability 7.0
         # See https://github.com/huggingface/trl/issues/2798
         if DEVICE_TYPE == "cuda":
-            major_version, minor_version = torch.cuda.get_device_capability()
+            major_version, minor_version = torch.cuda.get_device_capability(get_target_device())
             if (major_version < 7) or (major_version == 7 and minor_version < 5):
                 print("Unsloth: Your GPU does not support prefix caching - will disable!")
                 enable_prefix_caching = False
@@ -4914,7 +7006,7 @@ def load_vllm(
             message = f"{platform} {torch.npu.get_device_name(0)}"
         else:
             platform = "CUDA"
-            major_version, minor_version = torch.cuda.get_device_capability()
+            major_version, minor_version = torch.cuda.get_device_capability(get_target_device())
             message = f"{platform} compute capability {major_version}.{minor_version}"
         pass
 
@@ -4938,6 +7030,12 @@ def load_vllm(
         if fp8_mode is not None and Version(vllm_version) >= Version("0.12.0"):
             native_fp8 = _get_vllm_online_fp8_quantization(fp8_mode)
             torchao_fp8 = native_fp8 is None
+        elif _fp8_bf16_tail_fraction() > 0:
+            print(
+                "Unsloth: UNSLOTH_FP8_BF16_TAIL is ignored: it only applies when vLLM quantizes a 16-bit "
+                "checkpoint online (load_in_fp8 on vLLM >= 0.12). A pre-quantized FP8 repo the name mapped "
+                "to keeps its own layers; pass use_exact_model_name = True with the 16-bit repo instead."
+            )
 
         if compilation_config == 3 and os.environ.get("UNSLOTH_VLLM_PIECEWISE_COMPILE", "0") != "1":
             install_fix = os.environ.get("UNSLOTH_VLLM_DECOMPOSE_SIZE_FIX", "1") != "0"
@@ -5052,7 +7150,8 @@ def load_vllm(
 
             max_num_batched_tokens = max_num_batched_tokens,
             max_num_seqs           = approx_max_num_seqs, # vLLM default uses 256 -> reduce if OOM
-            max_logprobs           = max_logprobs, # Disallow logprobs being returned
+            # Disallow logprobs being returned, except the top-k head score centering records.
+            max_logprobs           = max(int(max_logprobs or 0), _score_centering_k()),
             # Match TRL when reusing this engine for RL, including temperature scaling.
             logprobs_mode          = "processed_logprobs" if training else "raw_logprobs",
             seed                   = random_state, # Default is 0
@@ -5103,21 +7202,13 @@ def load_vllm(
                 }
 
         # [[CRITICAL for RL on policy]]
-        # Check for Cascade Attention which fails on A100 / L40 for vLLM < 0.11.0 versions
-        # Ada Lovelace 8.9 and Ampere 8.0
-        # See https://github.com/vllm-project/flash-attention/pull/87
-        # import vllm.vllm_flash_attn
-        # vllm.vllm_flash_attn.__version__ == 2.7.2.post1
+        # Pre-Hopper cascade attention is wrong until vllm-project/flash-attention#87, first pinned by vLLM 0.11.1.
+        # Judge the engine's card: outside torchrun vLLM's worker runs on ordinal 0 whatever card is current.
         if DEVICE_TYPE == "cuda":
-            major_version, minor_version = torch.cuda.get_device_capability()
-            if major_version < 9:
-                if Version(vllm_version) >= Version("0.11.0"):
-                    disable_cascade_attn = False
-                else:
-                    # Disable for A100, L40 etc
-                    disable_cascade_attn = True
-                    print("Unsloth: Disabling `disable_cascade_attn` in vLLM to allow for better on policy RL!")
-                engine_args["disable_cascade_attn"] = disable_cascade_attn
+            major_version, minor_version = torch.cuda.get_device_capability(get_target_device())
+            if _vllm_cascade_attn_needs_disable(vllm_version, major_version):
+                engine_args["disable_cascade_attn"] = True
+                print("Unsloth: Disabling cascade attention in vLLM to allow for better on policy RL!")
 
             # FlashInfer has a bug with block_size=16 and head_dim>=256 on Blackwell (SM100+).
             # https://github.com/flashinfer-ai/flashinfer/issues/1993
@@ -5126,7 +7217,8 @@ def load_vllm(
             if major_version >= 10:
                 _text_config = getattr(config, "text_config", config)
                 _head_dim = _config_get(_text_config, "head_dim")
-                if _head_dim is not None and _head_dim >= 256:
+                # DeepSeek-V4.1's sparse MLA backends pick their own block size (128) and refuse 32.
+                if _head_dim is not None and _head_dim >= 256 and not is_deepseek_v41_config(config):
                     engine_args["block_size"] = 32
                     logger.info(f"Unsloth: Setting vLLM block_size=32 for head_dim={_head_dim} to avoid FlashInfer bug on Blackwell.")
         pass
@@ -5137,10 +7229,23 @@ def load_vllm(
         if fp8_mode is not None and Version(vllm_version) >= Version("0.12.0"):
             if native_fp8 is not None:
                 engine_args["quantization"] = native_fp8
-                online_ignore = _vllm_online_fp8_moe_ignore(config)
-                if online_ignore is not None:
+                online_ignore = list(_vllm_online_fp8_moe_ignore(config) or [])
+                tail_ignore = _vllm_online_fp8_bf16_tail_ignore(config)
+                if tail_ignore:
+                    tail = _fp8_bf16_tail_layers(config, _fp8_bf16_tail_fraction())
+                    print(
+                        f"Unsloth: UNSLOTH_FP8_BF16_TAIL keeps decoder layers {tail[0]}-{tail[-1]} and any "
+                        "MoE shared experts in 16-bit for both vLLM and training."
+                    )
+                    online_ignore += tail_ignore
+                if online_ignore:
                     engine_args["quantization_config"] = {"ignore": online_ignore}
             else:
+                if _fp8_bf16_tail_fraction() > 0:
+                    print(
+                        "Unsloth: UNSLOTH_FP8_BF16_TAIL needs vLLM's native online FP8 (vLLM >= 0.24 for "
+                        "row-wise); the torchao fallback quantizes every layer, so it is ignored here."
+                    )
                 from torchao.core.config import config_to_dict
                 torchao_config = _get_torchao_fp8_config(fp8_mode)
                 hf_overrides = {
@@ -5148,6 +7253,37 @@ def load_vllm(
                 }
                 engine_args["quantization"] = "torchao"
                 engine_args["hf_overrides"] = hf_overrides
+
+        # NVFP4 compressed-tensors: roll out W4A16 like the trainer (UNSLOTH_VLLM_NVFP4_A16=0 keeps W4A4), and keep
+        # the compressed-tensors weights at load so the training model shares them instead of loading them again.
+        # Not for return_args (`vllm serve`) or use_async (AsyncLLMEngine runs its core in a spawned process): the
+        # hooks below live in this process only, so a separate engine keeps the checkpoint's own W4A4 config (its
+        # input_global_scale tensors would have nowhere to load), and training cannot share its weights anyway.
+        if _ct_nvfp4_groups(config) and not (return_args or use_async):
+            text_config = getattr(config, "text_config", None) or config
+            if any(_config_get(text_config, k) for k in ("num_experts", "num_local_experts", "n_routed_experts")):
+                # vLLM's NVFP4 MoE methods repack the experts and nothing hands them to training yet.
+                raise NotImplementedError(
+                    "Unsloth: fast_inference = True does not support NVFP4 compressed-tensors MoE checkpoints yet. "
+                    "Set fast_inference = False to train it, or load the 16-bit (BF16) checkpoint."
+                )
+            if not _patch_vllm_nvfp4_keep_compressed_tensors_weights():
+                raise NotImplementedError(
+                    "Unsloth: fast_inference with an NVFP4 compressed-tensors checkpoint needs vLLM's "
+                    "CompressedTensorsW4A4Fp4 scheme, which this vLLM does not have. Upgrade vLLM or set "
+                    "fast_inference = False."
+                )
+            _UNSLOTH_KEEP_NVFP4_CT_WEIGHTS = True
+            a16_quantization_config = _vllm_nvfp4_a16_quantization_config(config)
+            if a16_quantization_config is not None:
+                _UNSLOTH_NVFP4_DROP_INPUT_SCALES = True
+                engine_args["hf_overrides"] = {
+                    **engine_args.get("hf_overrides", {}), "quantization_config": a16_quantization_config,
+                }
+                print(
+                    "Unsloth: vLLM runs this NVFP4 checkpoint W4A16 (bf16 activations) like training does. "
+                    "Set UNSLOTH_VLLM_NVFP4_A16=0 to keep its NVFP4 activations (W4A4)."
+                )
 
         # vLLM reads config.json itself, so the caller's RoPE scaling only reaches it as an
         # override; without it positions past the native window index out of the cos/sin cache.
@@ -5162,45 +7298,72 @@ def load_vllm(
                 rope_overrides["max_position_embeddings"] = max_seq_length
             engine_args["hf_overrides"] = {**engine_args.get("hf_overrides", {}), **rope_overrides}
 
-        # return_args callers (SyntheticDataKit's `vllm serve`) turn every value into a CLI flag with
-        # str(), and vLLM parses --speculative-config as JSON, so a dict here kills the server.
-        suffix_config = None if return_args else _vllm_suffix_decoding_config()
         pre_speculation_sizes = None
-        if suffix_config is not None:
+        if user_speculative_config is not None:
+            spec_what = "suffix decoding" if user_speculative_config.get("method", None) == "suffix" \
+                else "speculative decoding"
             pre_speculation_sizes = (
                 approx_max_num_seqs, max_num_batched_tokens,
                 engine_args.get("max_num_seqs"), engine_args.get("max_num_batched_tokens"),
             )
-            engine_args["speculative_config"] = suffix_config
+            if use_bitsandbytes and user_speculative_config.get("method", None) in ("eagle", "eagle3", "draft_model") \
+                    and user_speculative_config.get("draft_load_config", None) is None:
+                # vLLM loads the draft with the target's load config when draft_load_config is unset, i.e. the
+                # bitsandbytes loader of a QLoRA target, which a 16-bit draft checkpoint fails.
+                from vllm.config import LoadConfig
+                user_speculative_config = {**user_speculative_config, "draft_load_config": LoadConfig(load_format = "auto")}
+                print("Unsloth: the speculative draft loads with vLLM's default loader, not the target's bitsandbytes one.")
+            engine_args["speculative_config"] = user_speculative_config
             if enable_lora:
+                user_speculative_config = _resolve_speculative_depth(
+                    engine_args, AsyncEngineArgs if use_async else EngineArgs,
+                )
                 fitted_max_num_seqs = _fit_max_num_seqs_to_speculation(
-                    engine_args["max_num_seqs"], engine_args["max_num_batched_tokens"], suffix_config,
+                    engine_args["max_num_seqs"], engine_args["max_num_batched_tokens"], user_speculative_config,
                 )
                 if fitted_max_num_seqs < engine_args["max_num_seqs"]:
                     print(
                         f"Unsloth: Lowering vLLM max_num_seqs from {engine_args['max_num_seqs']} to "
-                        f"{fitted_max_num_seqs} so LoRA fits the suffix decoding lookahead."
+                        f"{fitted_max_num_seqs} so LoRA fits the {spec_what} lookahead."
                     )
                     approx_max_num_seqs = fitted_max_num_seqs
                     engine_args["max_num_seqs"] = fitted_max_num_seqs
                 fitted_max_num_batched_tokens = _fit_max_num_batched_tokens_to_speculation(
-                    engine_args["max_num_seqs"], engine_args["max_num_batched_tokens"], suffix_config,
+                    engine_args["max_num_seqs"], engine_args["max_num_batched_tokens"], user_speculative_config,
                 )
                 if fitted_max_num_batched_tokens > engine_args["max_num_batched_tokens"]:
                     print(
                         f"Unsloth: Raising vLLM max_num_batched_tokens from {engine_args['max_num_batched_tokens']} "
-                        f"to {fitted_max_num_batched_tokens} so one LoRA sequence fits the suffix decoding lookahead."
+                        f"to {fitted_max_num_batched_tokens} so one LoRA sequence fits the {spec_what} lookahead."
                     )
                     max_num_batched_tokens = fitted_max_num_batched_tokens
                     engine_args["max_num_batched_tokens"] = fitted_max_num_batched_tokens
-            print(f"Unsloth: vLLM uses suffix decoding for generation with speculative_config = {suffix_config}.")
+            if _speculative_config_has_secret(user_speculative_config):
+                _patch_vllm_log_non_default_args()
+            print(
+                f"Unsloth: vLLM uses {spec_what} for generation with speculative_config = "
+                f"{_redact_speculative_config(user_speculative_config)}."
+            )
+            if training:
+                # GRPO notebooks pass min_p = 0.1, which vLLM 0.34 refuses with speculation on.
+                print(
+                    "Unsloth: speculative decoding does not support min_p or logit_bias, so set min_p = 0.0 in "
+                    "GRPOConfig(vllm_sampling_params = SamplingParams(...)). The rollouts stay exact: draft tokens "
+                    "are accepted by rejection sampling."
+                )
         # Same str() problem for return_args: vLLM json-parses --hf-overrides, and a `vllm serve`
         # has no trainer whose logprobs the fp32 head would have to match.
         fp32_head_overrides = {} if return_args else _vllm_fp32_lm_head_overrides(training)
         if fp32_head_overrides:
             engine_args["hf_overrides"] = {**engine_args.get("hf_overrides", {}), **fp32_head_overrides}
-            print("Unsloth: vLLM computes rollout logits with an fp32 lm_head (UNSLOTH_VLLM_FP32_LM_HEAD=1).")
-            _warn_fp32_lm_head_set_late()
+            if _fp32_lm_head_requested():
+                print("Unsloth: vLLM computes rollout logits with an fp32 lm_head (UNSLOTH_VLLM_FP32_LM_HEAD=1).")
+                _warn_fp32_lm_head_set_late()
+            else:
+                print(
+                    "Unsloth: vLLM computes rollout logits with an fp32 lm_head to match the trainer's logprobs "
+                    "(UNSLOTH_VLLM_FP32_LM_HEAD=0 turns it off)."
+                )
 
         # Pin the backend for the worker, which the sys.modules block only reaches under
         # fork. An explicit backend is a HARD pin: cuda.py raises "Selected backend ... is
@@ -5229,6 +7392,18 @@ def load_vllm(
                 engine_args["attention_backend"] = "TRITON_MLA"
             elif _flash_attn_is_selectable():
                 engine_args["attention_backend"] = "FLASH_ATTN"
+            # vLLM's switch for the sm90+ warmup's unguarded flashinfer.autotuner import; dropped on older vLLM.
+            if "enable_flashinfer_autotune" not in engine_args and "kernel_config" not in engine_args:
+                engine_args["enable_flashinfer_autotune"] = False
+
+        # Training builds its FP8 layers from vLLM's weight tensors, so keep block FP8 off kernels that repack
+        # them (FP8 Marlin on sm89, vLLM >= 0.29). Not for `vllm serve` or the async engine: nothing is shared.
+        if (is_fp8 or native_fp8 is not None) and DEVICE_TYPE == "cuda" and not (return_args or use_async):
+            _good_keys = inspect.signature(EngineArgs).parameters.keys()
+            fp8_share_args, fp8_share_message = _vllm_fp8_block_share_backend_args(engine_args, _good_keys)
+            if fp8_share_args:
+                engine_args.update(fp8_share_args)
+                print(fp8_share_message)
 
         # torchrun / DDP: one engine per rank in the job's process group (see the helper).
         # The async engine always runs its core in a subprocess, which external_launcher refuses.
@@ -5247,6 +7422,9 @@ def load_vllm(
                 print(f"Unsloth: Not an error, but `{key}` is not supported in vLLM. Skipping.")
             pass
         pass
+        # After the filter (no "not supported" line). Not for `vllm serve`: own process, CLI drops False.
+        if not return_args:
+            engine_args.update(_vllm_colocated_cache_args(good_keys, engine_args.get("enable_prefix_caching")))
         ssm_dtype_args, ssm_dtype_message = _vllm_mamba_ssm_cache_dtype_args(config, good_keys, training)
         engine_args.update(ssm_dtype_args)
         if ssm_dtype_message is not None:
@@ -5361,103 +7539,115 @@ def load_vllm(
                 # A terminal raise chains this traceback as __context__: free the engine's frames.
                 traceback.clear_frames(error.__traceback__)
                 error = str(error)
-                if count_reduces and _EXTERNAL_LAUNCHER_MEMORY_REDUCES > reduces_before:
+                agree = count_reduces and _EXTERNAL_LAUNCHER_MEMORY_REDUCES > reduces_before
+                if agree:
                     _external_launcher_attempt_agreed(failed = True, error = error)
-                # `expandable_segments:True` + sleep/standby mode is a deterministic
-                # config clash raised by CuMemAllocator.__init__, not an OOM, and
-                # retrying with a smaller gpu_memory_utilization can never clear it.
-                # Its text mentions PYTORCH_CUDA_ALLOC_CONF (ours) or "memory pool"
-                # (upstream vLLM), so a loose "alloc" / "memory" substring test
-                # reported it as an OOM and sent users to fixes that cannot work.
-                if _is_expandable_segments_error(error):
-                    raise RuntimeError(_expandable_segments_standby_message(error))
-                # Config validation, before any allocation: load once more without it.
-                if engine_args.get("use_replayssm") and _is_vllm_replayssm_refusal(error):
-                    engine_args.pop("use_replayssm")
-                    if replayssm_set_runner:
-                        os.environ.pop("VLLM_USE_V2_MODEL_RUNNER", None)
-                        _UNSLOTH_SET_V1_RUNNER = False
-                    print(f"Unsloth: vLLM refused ReplaySSM, loading without it.\nError:\n{error}")
-                    continue
-                # A transient race: retry the *identical* load rather than fall
-                # through to the generic "memory" branch below, which would shrink
-                # gpu_memory_utilization and max_num_seqs for the rest of the run
-                # over a failure neither caused. Standby is excluded because
-                # CuMemAllocator is a singleton in this process, so a second load
-                # would stack on the failed attempt's pool. Counted separately from
-                # `trials` so a race followed by a genuine OOM still gets its
-                # shrink-and-retry.
-                if _is_memory_profiling_race_error(error):
-                    race_trials += 1
-                    if race_trials < _MEMORY_PROFILING_RACE_MAX_TRIALS and not unsloth_vllm_standby:
+                # Every rank failed past vLLM's memory MIN, but each picks retry or raise on its own error
+                # and budget: retry only if every rank does, else a lone retry waits in that MIN.
+                retrying = True
+                try:
+                    # `expandable_segments:True` + sleep/standby mode is a deterministic
+                    # config clash raised by CuMemAllocator.__init__, not an OOM, and
+                    # retrying with a smaller gpu_memory_utilization can never clear it.
+                    # Its text mentions PYTORCH_CUDA_ALLOC_CONF (ours) or "memory pool"
+                    # (upstream vLLM), so a loose "alloc" / "memory" substring test
+                    # reported it as an OOM and sent users to fixes that cannot work.
+                    if _is_expandable_segments_error(error):
+                        raise RuntimeError(_expandable_segments_standby_message(error))
+                    # Config validation, before any allocation: load once more without it.
+                    if engine_args.get("use_replayssm") and _is_vllm_replayssm_refusal(error):
+                        engine_args.pop("use_replayssm")
+                        if replayssm_set_runner:
+                            os.environ.pop("VLLM_USE_V2_MODEL_RUNNER", None)
+                            _UNSLOTH_SET_V1_RUNNER = False
+                        print(f"Unsloth: vLLM refused ReplaySSM, loading without it.\nError:\n{error}")
+                        continue
+                    # A transient race: retry the *identical* load rather than fall
+                    # through to the generic "memory" branch below, which would shrink
+                    # gpu_memory_utilization and max_num_seqs for the rest of the run
+                    # over a failure neither caused. Standby is excluded because
+                    # CuMemAllocator is a singleton in this process, so a second load
+                    # would stack on the failed attempt's pool. Counted separately from
+                    # `trials` so a race followed by a genuine OOM still gets its
+                    # shrink-and-retry.
+                    if _is_memory_profiling_race_error(error):
+                        race_trials += 1
+                        if race_trials < _MEMORY_PROFILING_RACE_MAX_TRIALS and not unsloth_vllm_standby:
+                            print(
+                                f"Unsloth: Another process on this GPU freed memory while vLLM was profiling. "
+                                f"Retrying the load unchanged ({race_trials} of {_MEMORY_PROFILING_RACE_MAX_TRIALS}).\n"
+                                f"Error:\n{error}"
+                            )
+                            continue
+                        raise RuntimeError(_memory_profiling_race_message(
+                            error,
+                            trials = race_trials,
+                            unsloth_vllm_standby = unsloth_vllm_standby,
+                        ))
+                    trials += 1
+                    if trials >= 2 or unsloth_vllm_standby:
+                        # Sleep mode uses CuMemAllocator which can't run multiple instances in single process.
+                        # We can't do retry because vLLM will fail to load with said error.
+                        if unsloth_vllm_standby and _is_out_of_memory_error(error):
+                            raise MemoryError(
+                                f"Unsloth: Your GPU ran out of memory loading vLLM with standby mode enabled.\n"
+                                f"Your GPU has {total_gb:.1f} GB VRAM with gpu_memory_utilization={gpu_memory_utilization:.3f}.\n"
+                                f"Try one of these fixes:\n"
+                                f"  1. Lower gpu_memory_utilization: model, tokenizer = FastLanguageModel.from_pretrained(..., gpu_memory_utilization=0.6)\n"
+                                f"  2. Disable standby mode: remove os.environ['UNSLOTH_VLLM_STANDBY'] = '1'\n"
+                                f"  3. Use a smaller model or quantization (load_in_4bit=True)\n"
+                                f"Original error: {error}"
+                            )
+                        raise RuntimeError(error)
+
+                    if "gpu_memory_utilization" in error or "memory" in error:
+                        approx_max_num_seqs, max_num_batched_tokens = _shrink_for_memory_retry(
+                            approx_max_num_seqs, max_num_batched_tokens, max_seq_length,
+                            engine_args.get("speculative_config") if enable_lora else None,
+                        )
+                        engine_args["max_num_seqs"] = approx_max_num_seqs
+                        engine_args["max_num_batched_tokens"] = max_num_batched_tokens
+                        engine_args["gpu_memory_utilization"] *= 0.85
                         print(
-                            f"Unsloth: Another process on this GPU freed memory while vLLM was profiling. "
-                            f"Retrying the load unchanged ({race_trials} of {_MEMORY_PROFILING_RACE_MAX_TRIALS}).\n"
+                            f"Unsloth: Retrying vLLM to process {approx_max_num_seqs} sequences and {max_num_batched_tokens} tokens in tandem.\n"\
                             f"Error:\n{error}"
                         )
-                        continue
-                    raise RuntimeError(_memory_profiling_race_message(
-                        error,
-                        trials = race_trials,
-                        unsloth_vllm_standby = unsloth_vllm_standby,
-                    ))
-                trials += 1
-                if trials >= 2 or unsloth_vllm_standby:
-                    # Sleep mode uses CuMemAllocator which can't run multiple instances in single process.
-                    # We can't do retry because vLLM will fail to load with said error.
-                    if unsloth_vllm_standby and _is_out_of_memory_error(error):
-                        raise MemoryError(
-                            f"Unsloth: Your GPU ran out of memory loading vLLM with standby mode enabled.\n"
-                            f"Your GPU has {total_gb:.1f} GB VRAM with gpu_memory_utilization={gpu_memory_utilization:.3f}.\n"
-                            f"Try one of these fixes:\n"
-                            f"  1. Lower gpu_memory_utilization: model, tokenizer = FastLanguageModel.from_pretrained(..., gpu_memory_utilization=0.6)\n"
-                            f"  2. Disable standby mode: remove os.environ['UNSLOTH_VLLM_STANDBY'] = '1'\n"
-                            f"  3. Use a smaller model or quantization (load_in_4bit=True)\n"
-                            f"Original error: {error}"
-                        )
-                    raise RuntimeError(error)
-
-                if "gpu_memory_utilization" in error or "memory" in error:
-                    approx_max_num_seqs, max_num_batched_tokens = _shrink_for_memory_retry(
-                        approx_max_num_seqs, max_num_batched_tokens, max_seq_length,
-                        engine_args.get("speculative_config") if enable_lora else None,
-                    )
-                    engine_args["max_num_seqs"] = approx_max_num_seqs
-                    engine_args["max_num_batched_tokens"] = max_num_batched_tokens
-                    engine_args["gpu_memory_utilization"] *= 0.85
-                    print(
-                        f"Unsloth: Retrying vLLM to process {approx_max_num_seqs} sequences and {max_num_batched_tokens} tokens in tandem.\n"\
-                        f"Error:\n{error}"
-                    )
-                else:
-                    # Detect FlashInfer JIT compilation failures due to missing nvcc/ninja
-                    error_lower = error.lower()
-                    if ("could not find nvcc" in error_lower) or \
-                       ("cuda_home" in error_lower and "does not exist" in error_lower):
-                        raise RuntimeError(
-                            f"FlashInfer failed to JIT-compile: nvcc (CUDA compiler) not found.\n"
-                            f"Fix options:\n"
-                            f"  1. Install the CUDA toolkit (nvcc) or set CUDA_HOME to your CUDA installation\n"
-                            f"  2. Disable FlashInfer: set environment variable UNSLOTH_VLLM_NO_FLASHINFER=1\n"
-                            f"     e.g. import os; os.environ['UNSLOTH_VLLM_NO_FLASHINFER'] = '1'  # before importing unsloth\n"
-                            f"Original error: {error}"
-                        )
-                    elif ("ninja" in error_lower) and \
-                         ("no such file" in error_lower or "errno 2" in error_lower or "not found" in error_lower):
-                        raise RuntimeError(
-                            f"FlashInfer failed to JIT-compile: ninja (build tool) not found.\n"
-                            f"Fix options:\n"
-                            f"  1. Install ninja: pip install ninja\n"
-                            f"  2. Disable FlashInfer: set environment variable UNSLOTH_VLLM_NO_FLASHINFER=1\n"
-                            f"     e.g. import os; os.environ['UNSLOTH_VLLM_NO_FLASHINFER'] = '1'  # before importing unsloth\n"
-                            f"Original error: {error}"
-                        )
-                    raise RuntimeError(error)
+                    else:
+                        # Detect FlashInfer JIT compilation failures due to missing nvcc/ninja
+                        error_lower = error.lower()
+                        if ("could not find nvcc" in error_lower) or \
+                           ("cuda_home" in error_lower and "does not exist" in error_lower):
+                            raise RuntimeError(
+                                f"FlashInfer failed to JIT-compile: nvcc (CUDA compiler) not found.\n"
+                                f"Fix options:\n"
+                                f"  1. Install the CUDA toolkit (nvcc) or set CUDA_HOME to your CUDA installation\n"
+                                f"  2. Disable FlashInfer: set environment variable UNSLOTH_VLLM_NO_FLASHINFER=1\n"
+                                f"     e.g. import os; os.environ['UNSLOTH_VLLM_NO_FLASHINFER'] = '1'  # before importing unsloth\n"
+                                f"Original error: {error}"
+                            )
+                        elif ("ninja" in error_lower) and \
+                             ("no such file" in error_lower or "errno 2" in error_lower or "not found" in error_lower):
+                            raise RuntimeError(
+                                f"FlashInfer failed to JIT-compile: ninja (build tool) not found.\n"
+                                f"Fix options:\n"
+                                f"  1. Install ninja: pip install ninja\n"
+                                f"  2. Disable FlashInfer: set environment variable UNSLOTH_VLLM_NO_FLASHINFER=1\n"
+                                f"     e.g. import os; os.environ['UNSLOTH_VLLM_NO_FLASHINFER'] = '1'  # before importing unsloth\n"
+                                f"Original error: {error}"
+                            )
+                        raise RuntimeError(error)
+                except BaseException:
+                    retrying = False
+                    raise
+                finally:
+                    if agree:
+                        _external_launcher_retry_agreed(retrying, error)
             finally:
                 # Every failed exit drops the engine's registry roots; its frames were cleared above.
                 if not loaded: _release_failed_vllm_engine(registries_before)
             pass
         pass
+        _UNSLOTH_KEEP_NVFP4_CT_WEIGHTS = _UNSLOTH_NVFP4_DROP_INPUT_SCALES = False
         if count_reduces and _EXTERNAL_LAUNCHER_MEMORY_REDUCES > reduces_before:
             _external_launcher_attempt_agreed(failed = False)
         # Save maximum requests length since llm.generate fails to partition inputs sometimes
@@ -5465,6 +7655,9 @@ def load_vllm(
         if engine_args.get("enable_return_routed_experts", False):
             from .routing_replay import wrap_vllm_generate
             wrap_vllm_generate(llm)
+        if _score_centering_k() > 0:
+            from .score_centering import wrap_vllm_generate_topk
+            wrap_vllm_generate_topk(llm, _score_centering_k())
         padded_ids = _padded_vocab_ids(config)
         if padded_ids:
             suppress_vllm_padded_vocab(
@@ -5480,6 +7673,7 @@ def load_vllm(
             _UNSLOTH_FLASHINFER_BLOCK_OWNERS += 1
 
     except BaseException:
+        _UNSLOTH_KEEP_NVFP4_CT_WEIGHTS = _UNSLOTH_NVFP4_DROP_INPUT_SCALES = False
         # The block exists to protect an engine. If we never got one, there is nothing to
         # protect, and leaving flashinfer hidden would break an unrelated later import in
         # the same session for no reason. A successful load keeps the block, because vLLM
@@ -5501,6 +7695,12 @@ def load_vllm(
     #     print(f"Unsloth: Standby mode is enabled. Pre-sleeping vLLM model to reduce OOMs.")
     #     llm.sleep(os.environ.get('VLLM_SLEEP_MODE', "1"))
 
+    # GRPO warns when an FP8 KV cache runs without the vLLM importance sampling correction.
+    try:
+        llm._unsloth_float8_kv_cache = bool(float8_kv_cache)
+    except Exception:
+        pass
+
     # Cleanup
     collect_garbage(after = _device_empty_cache)
     return llm
@@ -5510,12 +7710,8 @@ pass
 def create_batches(requests, num_sequences = 64):
     # All Unsloth Zoo code licensed under LGPLv3
     # llm.generate must be batched
-    n_splits = int(math.ceil(len(requests) / num_sequences))
-    offsets = np.arange(0, len(requests), num_sequences)
-    if offsets[-1] != len(requests):
-        offsets = np.hstack((offsets, len(requests)))
-    batches = [requests[offsets[i]:offsets[i+1]] for i in range(len(offsets)-1)]
-    return batches
+    num_sequences = max(int(num_sequences), 1)
+    return [requests[i:i+num_sequences] for i in range(0, len(requests), num_sequences)]
 pass
 
 
@@ -5560,8 +7756,12 @@ def _save_dir_atomically(save_fn, save_directory, rank):
     """
     # All Unsloth Zoo code licensed under LGPLv3
     save_directory = os.fspath(save_directory)
-    tmp = f"{save_directory.rstrip(os.sep)}.unsloth_tmp_rank{rank}_{os.getpid()}"
-    shutil.rmtree(tmp, ignore_errors = True)
+    import tempfile
+    parent, base = os.path.split(save_directory.rstrip(os.sep) or save_directory)
+    parent = parent or os.curdir
+    os.makedirs(parent, exist_ok = True)
+    # mkdtemp: owner-only, unpredictable O_EXCL name a peer writing the parent cannot pre-create or link.
+    tmp = tempfile.mkdtemp(prefix = f"{base}.unsloth_tmp_rank{rank}_", dir = parent)
     try:
         save_fn(tmp)
         for root, _, files in os.walk(tmp):
@@ -5569,6 +7769,8 @@ def _save_dir_atomically(save_fn, save_directory, rank):
             target = save_directory if rel == "." else os.path.join(save_directory, rel)
             os.makedirs(target, exist_ok = True)
             for name in files:
+                # A re-save keeps the mode of the file it replaces (weights the user restricted stay restricted).
+                keep_mode(os.path.join(root, name), os.path.join(target, name))
                 os.replace(os.path.join(root, name), os.path.join(target, name))
     finally:
         shutil.rmtree(tmp, ignore_errors = True)
@@ -5583,11 +7785,34 @@ def get_peft_config(save_directory):
 pass
 
 
+def _lora_adapter_name(model):
+    """The adapter load_lora serves: the active one, which PEFT names "default" unless the caller renamed it."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    configs = getattr(model, "peft_config", None) or {}
+    name = getattr(model, "active_adapter", None)
+    if isinstance(name, (list, tuple)):
+        name = name[0] if len(name) == 1 else None
+    if isinstance(name, str) and name in configs: return name
+    if "default" not in configs and len(configs) == 1: return next(iter(configs))
+    return "default"
+pass
+
+
+def _strip_lora_adapter_name(state_dict, name):
+    """vLLM reads lora_A.weight, PEFT names it lora_A.<adapter>.weight; other adapters' tensors stay out.
+    Same anchored rule for "default": a blind replace kept e.g. DPO's "ref" adapter and renamed module names
+    such as "default_mlp"."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    segment = re.compile(r"\.lora_([AB])\." + re.escape(name) + r"(?=\.|$)")
+    return {segment.sub(r".lora_\1", k):v for k, v in state_dict.items() if segment.search(k)}
+pass
+
+
 _LIVE_LORA_CONFIGS = {}
 def _live_lora_config(model, save_directory):
     """Live config, written once per process: a stale adapter_config.json means wrong r / lora_alpha (#2097)."""
     # All Unsloth Zoo code licensed under LGPLv3
-    config = model.peft_config["default"]
+    config = model.peft_config[_lora_adapter_name(model)]
     # Raw path key: os.path.abspath would cost a getcwd syscall per GRPO step.
     cached = _LIVE_LORA_CONFIGS.get(save_directory)
     if cached is None or cached[0] is not config:
@@ -5698,14 +7923,12 @@ def prepare_vllm_lora_loading(model):
         vllm_loras_B .append((v_layer.mlp.down_proj.lora_b_stacked[0], sd,))
     pass
 
-    # Check all shapes
     for model_lora_A, vllm_lora_A in zip(model_loras_A, vllm_loras_A):
         assert(model_lora_A.squeeze().shape == vllm_lora_A.squeeze().shape)
     for model_lora_B, (vllm_lora_B, s,) in zip(model_loras_B, vllm_loras_B):
         assert(model_lora_B.squeeze().shape == vllm_lora_B.squeeze().shape)
     pass
 
-    # Set model items
     model.model_loras_A = model_loras_A
     model.model_loras_B = model_loras_B
     model. vllm_loras_A = vllm_loras_A
@@ -5789,8 +8012,7 @@ def return_lora_modules(
 pass
 
 
-# Matches whole dotted segments, not substrings, so Qwen MoE's dense shared_expert stays servable; moe is the Gemma 4
-# spelling saving_utils.py remaps to .experts.
+# Whole segments: Qwen shared_expert stays servable; Gemma 4 moe remapped by saving_utils.py.
 _MOE_EXPERT_LORA_SEGMENTS = ("experts", "moe")
 
 # Names meaning expert only under their parent: GraniteMoE experts on transformers 4.57 to 5.0; the same pair is a DENSE
@@ -5826,6 +8048,17 @@ def _is_moe_per_expert_lora_key(key):
     )
 
 
+def _require_safe_adapter_bin_load(bin_path):
+    # torch < 2.6 runs code from a crafted pickle even with weights_only=True (CVE-2025-32434).
+    # All Unsloth Zoo code licensed under LGPLv3
+    from packaging.version import Version
+    if Version(str(torch.__version__)).release < (2, 6):
+        raise ValueError(
+            f"Unsloth: {bin_path} is a pickle, and torch {torch.__version__} cannot load one safely. "
+            "Upgrade torch to 2.6 or newer, or save the adapter as adapter_model.safetensors."
+        )
+
+
 def _saved_adapter_lora_keys(save_directory):
     """Adapter key names in a saved PEFT adapter, read from the file on disk.
 
@@ -5847,6 +8080,7 @@ def _saved_adapter_lora_keys(save_directory):
         except Exception:
             return []
     elif os.path.isfile(bin_path):
+        _require_safe_adapter_bin_load(bin_path)
         try:
             state_dict = torch.load(bin_path, map_location = "cpu", weights_only = True)
             keys = list(state_dict.keys())
@@ -5865,6 +8099,7 @@ def _saved_adapter_lora_tensors(save_directory):
         state_dict = load_file(safetensors_path, device = "cpu")
     else:
         bin_path = os.path.join(save_directory, "adapter_model.bin")
+        _require_safe_adapter_bin_load(bin_path)
         state_dict = torch.load(bin_path, map_location = "cpu", weights_only = True)
     return state_dict
 
@@ -5898,7 +8133,10 @@ def _get_vllm_lora_model(model, runner = None):
     """The live vLLM nn.Module, or None when it cannot be reached."""
     # All Unsloth Zoo code licensed under LGPLv3
     if runner is None: runner = _get_vllm_model_runner(model)
-    return getattr(runner, "model", None)
+    vllm_model = getattr(runner, "model", None)
+    # vLLM 0.11's CUDAGraphWrapper is no nn.Module (modules() / isinstance checks miss the model); unwrap it.
+    inner = getattr(vllm_model, "__dict__", {}).get("runnable") if not isinstance(vllm_model, torch.nn.Module) else None
+    return inner if isinstance(inner, torch.nn.Module) else vllm_model
 pass
 
 
@@ -6015,8 +8253,7 @@ def _vllm_lora_target_names(vllm_model, manager = None, lora_config = None):
         if isinstance(embedding_modules, dict):
             embedding_names.update(embedding_modules.keys())
 
-    # Prefer the manager's own dict: those are the names activate_adapter looks up, so a
-    # module vLLM declined to wrap is correctly absent from it.
+    # Prefer manager's dict (names activate_adapter looks up): unwrapped modules are absent.
     raw_names = list(getattr(manager, "modules", {}) or {})
     if len(raw_names) == 0:
         raw_names = [name for name, module in named_modules
@@ -6024,8 +8261,7 @@ def _vllm_lora_target_names(vllm_model, manager = None, lora_config = None):
 
     names = set()
     for name in raw_names:
-        # Once LoRA is enabled the modules are wrapped, so named_modules reports the
-        # LinearBase at `<module>.base_layer` while adapters name `<module>`.
+        # Once wrapped, named_modules reports `<module>.base_layer`; adapters name `<module>`.
         if name.endswith(".base_layer"): name = name[:-len(".base_layer")]
         names.add(name)
         # q_proj/k_proj/v_proj are one qkv_proj module in vLLM, so the adapter's own name
@@ -6255,6 +8491,37 @@ def _pad_lone_moe_expert_lora(model, state_dict):
 pass
 
 
+_MLA_KV_B_LORA_KEY = re.compile(r"(?:^|\.)kv_b_proj\.(?:base_layer\.)?lora_[AB]\.")
+_MLA_PROJ_LORA_KEY = re.compile(
+    r"(?:^|\.)self_attn\.(q_a_proj|kv_a_proj_with_mqa|q_b_proj|q_proj|o_proj)\.(?:base_layer\.)?lora_[AB]\."
+)
+# HF projection -> the vLLM module that holds it (vLLM fuses q_a_proj + kv_a_proj_with_mqa when q_lora_rank is set)
+_MLA_VLLM_PROJ = {"q_a_proj": "fused_qkv_a_proj", "kv_a_proj_with_mqa": "fused_qkv_a_proj"}
+
+
+def _is_vllm_lora_wrapped(module):
+    return module is not None and (hasattr(module, "base_layer") or type(module).__name__.endswith("WithLoRA"))
+pass
+
+
+def _vllm_mla_unread_lora_projections(vllm_model):
+    """MLA projections whose LoRA wrapper the forward never calls. The forward calls attn.mla_attn.X; vLLM 0.11.2
+    wraps attn.X and attn.mla_attn.X separately and loads the adapter into attn.X's (0.34 shares one wrapper)."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    unread = set()
+    if not isinstance(vllm_model, torch.nn.Module): return unread
+    for module in vllm_model.modules():
+        mla = getattr(module, "mla_attn", None)
+        if mla is None or not hasattr(module, "kv_b_proj"): continue
+        for proj in ("fused_qkv_a_proj", "kv_a_proj_with_mqa", "q_b_proj", "q_proj", "o_proj"):
+            outer, inner = getattr(module, proj, None), getattr(mla, proj, None)
+            if inner is None or inner is outer: continue
+            if _is_vllm_lora_wrapped(outer):
+                unread.add(proj)
+    return unread
+pass
+
+
 def _check_lora_is_servable(model, keys, source, peft_config):
     """Refuse an adapter vLLM would accept and then silently ignore.
 
@@ -6268,6 +8535,17 @@ def _check_lora_is_servable(model, keys, source, peft_config):
     rollouts from the base weights while the trainer updates the adapter.
     """
     # All Unsloth Zoo code licensed under LGPLv3
+    if keys and is_deepseek_v41_config(getattr(model, "config", None)):
+        verdict = getattr(model, "_unsloth_merged_rollout_state", None)
+        raise NotImplementedError(
+            "Unsloth: fast_inference=True serves a DeepSeek-V4.1 LoRA only through the merged-weight rollout, "
+            "which folds the adapter into the weights vLLM shares with training. vLLM's own LoRA cannot take "
+            "this adapter (vLLM names the layers wq_a / wkv / wo_a / ffn.experts, the training model "
+            "q_a_proj / kv_proj / o_a_proj / mlp.experts), and the fold is not used here because "
+            f"{getattr(verdict, 'reason', None) or 'UNSLOTH_VLLM_MERGED_ROLLOUT is off'}.\n"
+            "Unset UNSLOTH_VLLM_MERGED_ROLLOUT (or set it to 1) with a 16-bit model and plain LoRA, "
+            "or use fast_inference=False."
+        )
     expert_keys = [k for k in keys if _is_moe_expert_lora_key(k)]
     # Per-expert 2D and stacked keys need opposite vLLM wrappers.
     per_expert_keys = [k for k in expert_keys if _is_moe_per_expert_lora_key(k)]
@@ -6287,6 +8565,34 @@ def _check_lora_is_servable(model, keys, source, peft_config):
     pass
 
     if os.environ.get("UNSLOTH_DISABLE_LORA_NAME_CHECK", "0") == "1": return
+    mla_keys = [k for k in keys if _MLA_KV_B_LORA_KEY.search(k)]
+    if mla_keys and _vllm_mla_layers(_get_vllm_lora_model(model)):
+        raise NotImplementedError(
+            f"Unsloth: fast_inference=True cannot serve a LoRA on the MLA kv_b_proj ({len(mla_keys)} adapter "
+            f"tensors in {source}, e.g. '{sorted(mla_keys)[0]}'). vLLM's multi-head latent attention computes "
+            "through W_UK_T / W_UV derived from the base kv_b_proj weight and never applies a kv_b_proj LoRA, so "
+            "rollouts would sample the base model while training updates the adapter.\n"
+            "Remove kv_b_proj from target_modules, load the model in 16-bit so the merged-weight rollout folds "
+            "it into the shared weights (UNSLOTH_VLLM_MERGED_ROLLOUT unset or 1), or use fast_inference=False.\n"
+            "Set UNSLOTH_DISABLE_LORA_NAME_CHECK=1 to load anyway."
+        )
+    mla_proj_keys = [k for k in keys if _MLA_PROJ_LORA_KEY.search(k)]
+    unread = _vllm_mla_unread_lora_projections(_get_vllm_lora_model(model)) if mla_proj_keys else set()
+    def _unread(key):
+        # kv_a_proj_with_mqa is its own module when q_lora_rank is None, else inside fused_qkv_a_proj
+        proj = _MLA_PROJ_LORA_KEY.search(key).group(1)
+        return proj in unread or _MLA_VLLM_PROJ.get(proj) in unread
+    unread_keys = [k for k in mla_proj_keys if _unread(k)]
+    if unread_keys:
+        raise NotImplementedError(
+            f"Unsloth: fast_inference=True cannot serve a LoRA on the MLA attention projections {sorted(unread)} with "
+            f"this vLLM ({len(unread_keys)} adapter tensors in {source}, e.g. '{sorted(unread_keys)[0]}'). Its "
+            "multi-head latent attention calls its own unwrapped copy of these projections, so vLLM would load "
+            "the adapter and sample from the base model while training updates it.\n"
+            "Upgrade vLLM, load the model in 16-bit so the merged-weight rollout folds the adapter into the "
+            "shared weights (UNSLOTH_VLLM_MERGED_ROLLOUT unset or 1; not with MoE expert LoRA), or use "
+            "fast_inference=False.\nSet UNSLOTH_DISABLE_LORA_NAME_CHECK=1 to load anyway."
+        )
     unmatched = _unmatched_lora_keys(model, keys)
     if not unmatched: return
     examples = "\n".join(f"  {k}  ->  {n}" for k, n in sorted(unmatched)[:5])
@@ -6320,8 +8626,7 @@ _MERGED_ROLLOUT_EMBEDDING_LEAVES = frozenset((
     "embed_tokens", "lm_head", "wte", "wpe", "embed_in", "embed_out", "word_embeddings", "output",
 ))
 _MERGED_ROLLOUT_ATTENTION = re.compile(r"(?:^|\.)(?:self_attn|attn|attention|self_attention)(?:\.|$)")
-# vLLM module suffixes left on LoRA in attention mode (MLP, MoE experts, linear attention, conv); over-inclusion only
-# wraps a module with no LoRA, while a missing suffix fails loudly in _check_lora_is_servable.
+# Suffixes left on LoRA in attention mode; extras are harmless, a missing one fails loudly.
 _MERGED_ROLLOUT_PUNICA_MODULES = (
     "gate_up_proj", "gate_proj", "up_proj", "down_proj", "experts",
     "w1", "w2", "w3", "w13", "fc1", "fc2", "c_fc", "dense_h_to_4h", "dense_4h_to_h",
@@ -6507,7 +8812,7 @@ class _MergedRolloutState(_MergedRolloutVerdict):
         self.folded = frozenset()  # module names folded; their LoRA tensors never go to vLLM
         self.rest = False        # other LoRA layers exist and are served by vLLM LoRA (attention mode)
         self.exact_targets = None  # exact mode (P is None): the folded targets until the unfold
-        self.fixup = None        # exact mode: {"bad", "elements"} of the last fold
+        self.fixup = None        # exact mode: {"bad", "elements", "store_bytes"} of the last fold
         self.depth = 0
         self.poisoned = None     # set when the restore failed twice
         self.model_ref = weakref.ref(model)
@@ -6536,6 +8841,66 @@ class _MergedLoRARequest:
     pass
     def __repr__(self):
         return f"_MergedLoRARequest(targets = {len(self.state.entries)})"
+pass
+
+
+def _vllm_mla_layers(vllm_model):
+    """[(kv_b_proj weight, {name: tensor})] per vLLM MLA layer: its decode reads W_UK_T / W_UV (AITER: W_K / W_V)
+    split off kv_b_proj.weight, held on the layer (vLLM >= 0.13) or its impl (0.11), never kv_b_proj itself."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    layers = []
+    if not isinstance(vllm_model, torch.nn.Module): return layers
+    for module in vllm_model.modules():
+        holders = [h for h in (module, getattr(module, "impl", None)) if h is not None]
+        if not any(isinstance(getattr(h, "kv_lora_rank", None), int) for h in holders): continue
+        derived, kv_b_proj = {}, None
+        for holder in holders:
+            if kv_b_proj is None: kv_b_proj = getattr(holder, "kv_b_proj", None)
+            names = set(getattr(holder, "__dict__", ()))
+            names.update(getattr(holder, "_parameters", None) or ())
+            names.update(getattr(holder, "_buffers", None) or ())
+            for name in names:
+                if not name.startswith(("W_U", "W_K", "W_V")): continue
+                value = getattr(holder, name, None)
+                if isinstance(value, torch.Tensor):
+                    derived[("impl." if holder is not module else "") + name] = value
+        if len(derived) == 0: continue
+        kv_b_proj = getattr(kv_b_proj, "base_layer", kv_b_proj)  # vLLM LoRA wrapper
+        W = getattr(kv_b_proj, "weight", None)
+        layers.append((W if isinstance(W, torch.Tensor) else None, derived))
+    return layers
+pass
+
+
+def _tensor_within(t, W):
+    """True when t is a view into W's own bytes (same storage, inside W's span)."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    if t.untyped_storage().data_ptr() != W.untyped_storage().data_ptr(): return False
+    if t.numel() == 0: return False
+    start = W.data_ptr()
+    end = start + W.numel() * W.element_size()
+    last = t.data_ptr() + sum((n - 1) * s for n, s in zip(t.shape, t.stride())) * t.element_size()
+    return start <= t.data_ptr() and last + t.element_size() <= end
+pass
+
+
+def _merged_rollout_mla_reason(name, W, mla_layers):
+    """None when every MLA decode weight derived from this kv_b_proj is a view of W (unquantized), so a fold is seen."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    consumers = [
+        derived for kv_W, derived in mla_layers
+        if kv_W is not None and kv_W.untyped_storage().data_ptr() == W.untyped_storage().data_ptr()
+        and kv_W.data_ptr() == W.data_ptr()
+    ]
+    if len(consumers) == 0:
+        return f"{name} is a kv_b_proj that no vLLM MLA layer could be confirmed to read in place"
+    for derived in consumers:
+        if not {"W_UK_T", "W_UV"} <= {key.rsplit(".", 1)[-1] for key in derived}:
+            return f"{name} is an MLA kv_b_proj that vLLM decodes through {sorted(derived)}, not W_UK_T / W_UV"
+        for key, value in derived.items():
+            if not _tensor_within(value, W):
+                return f"{name} is an MLA kv_b_proj whose vLLM decode weight {key} is a separate copy"
+    return None
 pass
 
 
@@ -6584,9 +8949,6 @@ def _merged_rollout_targets(model):
         leaf = name.rsplit(".", 1)[-1]
         if leaf in _MERGED_ROLLOUT_EMBEDDING_LEAVES:
             return None, f"{name} is an embedding or lm_head (possibly tied)"
-        if leaf == "kv_b_proj":
-            # MLA decodes via W_UK / W_UV copied from kv_b_proj at load, so a fold is unseen.
-            return None, f"{name} is an MLA kv_b_proj, which vLLM decodes through derived copies"
         if tuple(lora_A.keys()) != (adapter,):
             return None, f"{name} holds adapters {list(lora_A.keys())}"
         if len(getattr(module, "merged_adapters", None) or ()) != 0:
@@ -6647,6 +9009,12 @@ def _merged_rollout_targets(model):
     for name, module, W in targets:
         if W.untyped_storage().data_ptr() not in storages:
             return None, f"{name} does not share storage with the vLLM engine"
+    mla_layers = None
+    for name, module, W in targets:
+        if name.rsplit(".", 1)[-1] != "kv_b_proj": continue
+        if mla_layers is None: mla_layers = _vllm_mla_layers(vllm_model)
+        reason = _merged_rollout_mla_reason(name, W, mla_layers)
+        if reason is not None: return None, reason
     return targets, None
 pass
 
@@ -6662,12 +9030,19 @@ def _lora_is_sharded(model):
         from torch.distributed.tensor import DTensor
     except Exception:
         return False
-    # First adapter decides; avoids walking every parameter on each load_lora.
-    sharded = False
-    for n, p in model.named_parameters():
-        if ".lora_A." in n or ".lora_B." in n:
-            sharded = isinstance(p, DTensor)
-            break
+    # Any adapter decides; one left out of FSDP2 ignored_params stays plain; slots cached once.
+    if not isinstance(model, torch.nn.Module):
+        return any(isinstance(p, DTensor) for n, p in model.named_parameters() if ".lora_A." in n or ".lora_B." in n)
+    slots = model.__dict__.get("_unsloth_lora_slots")
+    if slots is None:
+        slots = []
+        for n, _ in model.named_parameters():
+            if ".lora_A." in n or ".lora_B." in n:
+                owner, _, key = n.rpartition(".")
+                slots.append((model.get_submodule(owner), key))
+        if slots:  # no adapters yet: look again next call
+            model.__dict__["_unsloth_lora_slots"] = slots
+    sharded = any(isinstance(owner._parameters.get(key), DTensor) for owner, key in slots)
     if sharded: model.__dict__["_unsloth_lora_is_sharded"] = True
     return sharded
 pass
@@ -6691,9 +9066,52 @@ def _lora_modules_state_dict(model):
 pass
 
 
-def _lora_state_dict(model):
+def _fsdp2_merged_rollout_requested():
+    """Opt-in: under native FSDP2, fold gathered adapters into the shared base instead of vLLM LoRA."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    return os.environ.get("UNSLOTH_FSDP2_MERGED_ROLLOUT", "0").strip().lower() in ("1", "true", "yes", "on")
+pass
+
+
+# lora module -> (full A, full B, shard versions at the gather)
+_FSDP2_GATHERED_AB = weakref.WeakKeyDictionary()
+
+
+def _local_version(param):
+    """Both counters needed: non-foreach steps bump the DTensor's, foreach / fused AdamW only _local_tensor's."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    out = [id(param)]
+    for t in (param, getattr(param, "_local_tensor", None)):
+        try: out.append(None if t is None else t._version)
+        except Exception: out.append(None)
+    return tuple(out)
+pass
+
+
+def _merged_rollout_adapter_weights(module, adapter):
+    """Under FSDP2 use load_lora's gathered copies (never gather here: one rank's fold must not wait for peers)."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    A = module.lora_A[adapter].weight
+    B = module.lora_B[adapter].weight
+    try:
+        from torch.distributed.tensor import DTensor
+    except Exception:
+        return A, B
+    if not (isinstance(A, DTensor) or isinstance(B, DTensor)): return A, B
+    entry = _FSDP2_GATHERED_AB.get(module)
+    if entry is None or entry[2] != (_local_version(A), _local_version(B)):
+        raise RuntimeError(
+            "Unsloth: an FSDP2 merged-weight rollout found no up-to-date gathered adapter. Call "
+            "model.load_lora(..., load_tensors = True) on every rank right before generate."
+        )
+    return entry[0], entry[1]
+pass
+
+
+def _lora_state_dict(model, reuse_gathered = False):
     """Full lora_A / lora_B tensors. Under FSDP2: gathered (collective on every rank), and taken outside
-    inference mode, where FSDP2 state_dict fails with "Cannot set version_counter for inference tensor"."""
+    inference mode, where FSDP2 state_dict fails with "Cannot set version_counter for inference tensor".
+    reuse_gathered: return load_lora's cached gather, no collective (used inside one rank's generate)."""
     # All Unsloth Zoo code licensed under LGPLv3
     def lora_items(state_dict):
         return {k: v for k, v in state_dict.items() if ".lora_A." in k or ".lora_B." in k}
@@ -6704,18 +9122,46 @@ def _lora_state_dict(model):
         "Unsloth: native FSDP2 gathers the LoRA adapters across ranks for save_lora / load_lora, "
         "so every rank must call them (a call on rank 0 alone waits for the others)."
     )
+    cache = _fsdp2_merged_rollout_requested() and isinstance(model, torch.nn.Module)
+    if cache:
+        slots = model.__dict__.get("_unsloth_lora_slots") or ()
+        versions = tuple(_local_version(owner._parameters.get(key)) for owner, key in slots)
+        cached = model.__dict__.get("_unsloth_fsdp2_lora_gather")
+        if reuse_gathered:
+            if cached is None or cached[0] != versions:
+                raise RuntimeError(
+                    "Unsloth: no up-to-date FSDP2 gather of the adapters (none yet, or an optimizer step since); "
+                    "call model.load_lora(..., load_tensors = True) on every rank right before generate."
+                )
+            return dict(cached[1])
+    # Not model.state_dict(): it packs every bnb QuantState (a host sync per 4-bit layer). FSDP2's pre-save hook is on lora_A / lora_B, so it still runs.
     with torch.inference_mode(False), torch.no_grad():
-        return {
+        gathered = {
             k: (v.full_tensor() if isinstance(v, DTensor) else v).detach()
-            for k, v in lora_items(model.state_dict()).items()
+            for k, v in lora_items(_lora_modules_state_dict(model)).items()
         }
+    if cache:
+        for name, module in model.named_modules():
+            lora_A, lora_B = getattr(module, "lora_A", None), getattr(module, "lora_B", None)
+            if not isinstance(lora_A, torch.nn.ModuleDict) or not isinstance(lora_B, torch.nn.ModuleDict): continue
+            for adapter in lora_A.keys():
+                kA, kB = f"{name}.lora_A.{adapter}.weight", f"{name}.lora_B.{adapter}.weight"
+                if kA in gathered and kB in gathered and adapter in lora_B:
+                    _FSDP2_GATHERED_AB[module] = (
+                        gathered[kA], gathered[kB],
+                        (_local_version(lora_A[adapter].weight), _local_version(lora_B[adapter].weight)),
+                    )
+        # After the gather: its pre-save hooks swap unsharded parameters (reshard_after_forward=False) back to DTensors.
+        versions = tuple(_local_version(owner._parameters.get(key)) for owner, key in slots)
+        model.__dict__["_unsloth_fsdp2_lora_gather"] = (versions, gathered)
+    return gathered
 pass
 
 
 def prepare_merged_rollout(model):
     # All Unsloth Zoo code licensed under LGPLv3
     if not _merged_rollout_enabled(): return None
-    if _lora_is_sharded(model):
+    if _lora_is_sharded(model) and not _fsdp2_merged_rollout_requested():
         # Fold needs whole deltas; vLLM LoRA serves the gathered adapters instead.
         if getattr(getattr(model, "vllm_engine", None), "_unsloth_merged_rollout_wrapped", False):
             _merged_rollout_log_once(
@@ -6752,7 +9198,9 @@ def _prepare_merged_rollout_locked(model):
         quiet = automatic
     else:
         targets, reason = _merged_rollout_targets(model)
-    if reason is None and automatic and any(_merged_rollout_is_param_wrapper(module) for _, module, _ in targets):
+    # DeepSeek-V4.1 has no vLLM LoRA fallback (see _check_lora_is_servable), so the default folds its experts too.
+    if reason is None and automatic and not is_deepseek_v41_config(getattr(model, "config", None)) \
+        and any(_merged_rollout_is_param_wrapper(module) for _, module, _ in targets):
         reason = "the automatic default does not fold MoE expert LoRA (set UNSLOTH_VLLM_MERGED_ROLLOUT=1 to force it)"
     if reason is None:
         if _merged_rollout_use_exact(targets):
@@ -6879,8 +9327,9 @@ def _merged_rollout_fold(W, module, adapter):
     """W = round(W + s * B @ A) once: fp32 row chunks, because CUDA bf16 addmm rounds
     s * B @ A to bf16 before adding W (two roundings)."""
     # All Unsloth Zoo code licensed under LGPLv3
-    A = module.lora_A[adapter].weight.to(W.dtype).float()
-    B = module.lora_B[adapter].weight.to(W.dtype).float()
+    A, B = _merged_rollout_adapter_weights(module, adapter)
+    A = A.to(W.dtype).float()
+    B = B.to(W.dtype).float()
     s = module.scaling[adapter]
     rows = max(1, _MERGED_ROLLOUT_FOLD_CHUNK_BYTES // (4 * W.shape[1]))
     for start in range(0, W.shape[0], rows):
@@ -6982,8 +9431,9 @@ def _merged_rollout_exact_target(ExactFoldTarget, module, W, adapter):
     [E, out, in] when PEFT swapped its in / out features, else [E, in, out].
     """
     # All Unsloth Zoo code licensed under LGPLv3
-    A = module.lora_A[adapter].weight.to(W.dtype)
-    B = module.lora_B[adapter].weight.to(W.dtype)
+    A, B = _merged_rollout_adapter_weights(module, adapter)
+    A = A.to(W.dtype)
+    B = B.to(W.dtype)
     if not _merged_rollout_is_param_wrapper(module):
         return ExactFoldTarget(W.unsqueeze(0), A.unsqueeze(0), B.unsqueeze(0), module.scaling[adapter])
     E = W.shape[0]
@@ -7010,15 +9460,17 @@ def _merged_rollout_exact_fold(state, adapter):
     state.exact_targets = targets
     state.fixup = exact_fold(targets, stream = state.stream)
     _merged_rollout_log_once(
-        f"Unsloth: exact merged rollout keeps {state.fixup['bad']:,} of {state.fixup['elements']:,} weights "
-        f"({100 * state.fixup['bad'] / max(state.fixup['elements'], 1):.2f}%) for the restore."
+        f"Unsloth: exact merged rollout restores {state.fixup['bad']:,} of {state.fixup['elements']:,} weights "
+        f"({100 * state.fixup['bad'] / max(state.fixup['elements'], 1):.2f}%) from a "
+        f"{state.fixup.get('store_bytes', 0) / 2**20:.1f} MB host store."
     )
 pass
 
 
 def _merged_rollout_restore(state):
     """Copy W back from P, retried once (idempotent); two failures poison the state.
-    Exact mode unfolds once: an unfold is not idempotent, so any failure poisons."""
+    Exact mode unfolds once: an unfold is not idempotent, so any failure poisons, except an out-of-memory error raised
+    before any weight changed (retried once)."""
     # All Unsloth Zoo code licensed under LGPLv3
     if state.entries and state.entries[0][2] is None:
         from .merged_rollout_exact import exact_unfold
@@ -7028,7 +9480,17 @@ def _merged_rollout_restore(state):
         try:
             _merged_rollout_synchronize(state)
             with torch.inference_mode():
-                exact_unfold(targets, stream = state.stream)
+                retry = False
+                try:
+                    exact_unfold(targets, stream = state.stream)
+                except torch.cuda.OutOfMemoryError:
+                    # OOM before any in-place write (no target restoring): safe to retry once.
+                    if any(t.restoring for t in targets): raise
+                    retry = True
+                if retry:
+                    # Outside the handler, so the failed attempt's traceback (and the scratch its frames hold) is freed.
+                    torch.cuda.empty_cache()
+                    exact_unfold(targets, stream = state.stream)
             state.record()
         except BaseException as error:
             state.poisoned = repr(error)
@@ -7150,33 +9612,129 @@ def _merged_rollout_lora_fallback(request, reason):
     )
     if LORA_REQUEST_ID is None: LORA_REQUEST_ID = 1
     with torch.inference_mode():
-        return _build_lora_request(model, request.save_directory, True, LORA_REQUEST_ID)
+        return _build_lora_request(model, request.save_directory, True, LORA_REQUEST_ID, reuse_gathered = True)
 pass
 
 
-def _merged_rollout_rest_request(request):
+def _merged_rollout_rest_request(request, scope = None):
     """vLLM LoRA for the layers not folded (attention mode), or None when everything is folded."""
     # All Unsloth Zoo code licensed under LGPLv3
     global LORA_REQUEST_ID
     state = request.state
     if not state.rest: return None
+    key = ("rest", id(state), request.save_directory)
+    if scope is not None and key in scope.requests: return scope.requests[key]
     model = state.model_ref()
     if model is None:
         raise RuntimeError("Unsloth: the model behind this merged-rollout LoRA request was freed.")
     if LORA_REQUEST_ID is None: LORA_REQUEST_ID = 1
     with torch.inference_mode():
-        return _build_lora_request(model, request.save_directory, True, LORA_REQUEST_ID, exclude = state.folded)
+        rest = _build_lora_request(model, request.save_directory, True, LORA_REQUEST_ID, exclude = state.folded,
+                                   reuse_gathered = True)
+    if scope is not None: scope.requests[key] = rest
+    return rest
+pass
+
+
+class _RolloutScope:
+    """An open vllm_rollout_scope on one engine: the fold it holds and the vLLM LoRA requests it reuses."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    __slots__ = ("depth", "hold", "state", "requests")
+
+    def __init__(self):
+        self.depth = 0
+        self.hold = None      # ExitStack keeping merged_rollout(state) entered until the scope closes
+        self.state = None     # the _MergedRolloutState that hold folded
+        self.requests = {}    # LoRA requests built inside the scope, reused by every later call
+pass
+
+
+def _rollout_scope(llm):
+    # All Unsloth Zoo code licensed under LGPLv3
+    scope = getattr(llm, "_unsloth_rollout_scope", None) if llm is not None else None
+    return scope if isinstance(scope, _RolloutScope) else None
+pass
+
+
+def _rollout_scope_idle_hold(scope):
+    """The scope holds a fold and no call is running under it (chat -> generate nests a plain generate)."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    return scope is not None and scope.hold is not None and scope.state.depth <= 1
+pass
+
+
+def _rollout_scope_release(llm, scope):
+    """Restore the fold a scope holds, then drop the KV that the folded weights wrote under base hashes."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    hold, scope.hold, scope.state = scope.hold, None, None
+    if hold is None: return
+    try:
+        hold.close()
+    finally:
+        if not _reset_merged_rollout_prefix_cache(llm):
+            llm._unsloth_merged_rollout_dirty = True
+            _merged_rollout_log_once(
+                "Unsloth: vLLM did not reset its prefix cache after a merged rollout. The base weights "
+                "are restored; every later call resets it first and refuses to run if that fails."
+            )
+pass
+
+
+def _rollout_scope_release_idle(llm, scope = None):
+    """Before a call that must not read the fold a scope holds (a base-model, real-LoRA or LoRA-fallback call), restore
+    it, then make sure the prefix cache no longer holds the KV the fold wrote under base hashes: a failed reset is
+    retried and refuses the call if it fails again. True when a fold was released (the cache is then clean)."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    if scope is None: scope = _rollout_scope(llm)
+    if not _rollout_scope_idle_hold(scope): return False
+    _rollout_scope_release(llm, scope)
+    _merged_rollout_clean_cache(llm)
+    return True
+pass
+
+
+@contextlib.contextmanager
+def vllm_rollout_scope(llm):
+    """Share one adapter fold and one vLLM LoRA request across every generate / chat call made inside, e.g. the
+    turns of one tool-calling rollout, whose weights do not change between calls. Per call, a merged-weight rollout
+    resets the prefix cache, folds, restores and resets again, and vLLM LoRA sends a new adapter name, so no turn
+    can reuse the KV of the turns before it. Inside the scope the first call folds (or builds the request) and the
+    restore plus reset run once at exit. Re-entrant. Nothing may run the training model or step the optimizer
+    inside: its base weights hold the folded adapter until the scope closes."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    if llm is None:
+        yield
+        return
+    with _MERGED_ROLLOUT_LOCK:
+        scope = _rollout_scope(llm)
+        if scope is None:
+            scope = _RolloutScope()
+            llm._unsloth_rollout_scope = scope
+        scope.depth += 1
+    try:
+        yield
+    finally:
+        with _MERGED_ROLLOUT_LOCK:
+            scope.depth -= 1
+            if scope.depth == 0:
+                if _rollout_scope(llm) is scope: llm._unsloth_rollout_scope = None
+                scope.requests.clear()
+                _rollout_scope_release(llm, scope)
 pass
 
 
 def _merged_rollout_call(request, llm, call, cache_was_reset = False):
     # All Unsloth Zoo code licensed under LGPLv3
     state = request.state
+    scope = _rollout_scope(llm)
+    # Another adapter (or the LoRA fallback for another engine) must not run on top of the fold this scope holds.
+    if scope is not None and scope.state is not state and _rollout_scope_release_idle(llm, scope):
+        cache_was_reset = True
     if state.engine_ref() is not llm:
         # Folding here would change another engine's weights and sample this one's base.
         return call(_merged_rollout_lora_fallback(request, "the request was passed to a different vLLM engine"))
     if state.depth != 0:
-        with merged_rollout(state): return call(_merged_rollout_rest_request(request))
+        with merged_rollout(state): return call(_merged_rollout_rest_request(request, scope))
     model = state.model_ref()
     if state.poisoned is None and (model is None or not state.is_valid_for(model)):
         # Adapter or base changed while held: rebuild, never fold a stale P.
@@ -7191,7 +9749,13 @@ def _merged_rollout_call(request, llm, call, cache_was_reset = False):
     if not cache_was_reset and not _reset_merged_rollout_prefix_cache(llm):
         return call(_merged_rollout_lora_fallback(request, "vLLM did not reset its prefix cache before the fold"))
     llm._unsloth_merged_rollout_last = weakref.ref(state)
-    rest_request = _merged_rollout_rest_request(request)
+    rest_request = _merged_rollout_rest_request(request, scope)
+    if scope is not None:
+        # Fold once for the whole scope: its exit restores and resets the prefix cache.
+        hold = contextlib.ExitStack()
+        hold.enter_context(merged_rollout(state))
+        scope.hold, scope.state = hold, state
+        with merged_rollout(state): return call(rest_request)
     try:
         with merged_rollout(state): return call(rest_request)
     finally:
@@ -7218,6 +9782,8 @@ def _merged_rollout_dispatch(request, llm, call, cache_was_reset):
         return _merged_rollout_call(request, llm, call, cache_was_reset)
     if all(isinstance(x, _MergedLoRARequest) for x in request) and len({id(x.state) for x in request}) == 1:
         return _merged_rollout_call(request[0], llm, call, cache_was_reset)
+    # No LoRA or base call may run on a scope's held fold; the adapter delta would apply twice.
+    _rollout_scope_release_idle(llm)
     real = {}
     for x in request:
         if isinstance(x, _MergedLoRARequest) and id(x.state) not in real:
@@ -7238,6 +9804,8 @@ def _wrap_merged_rollout_call(bound, llm):
             if not _merged_rollout_has_sentinel(request):
                 position = next((i for i, x in enumerate(args) if _merged_rollout_has_sentinel(x)), None)
                 if position is None:
+                    # A base-model call inside a scope must not read the weights the scope holds folded.
+                    _rollout_scope_release_idle(llm)
                     last = getattr(llm, "_unsloth_merged_rollout_last", lambda: None)()
                     if last is not None: _merged_rollout_wait_restore(last)
                     return bound(*args, **kwargs)
@@ -7278,16 +9846,6 @@ pass
 
 @torch.inference_mode
 def load_lora(model, save_directory, load_tensors = False, lora_request_id = None):
-    # vllm_lora_already_loaded(model)
-    # Check internally if model has hot loaded LoRAs
-    # if load_tensors and hasattr(model, "saved_vllm_lora_request"):# vllm_lora_already_loaded(model):
-    #     if not hasattr(model, "model_loras_A"):
-    #         # Prepare vLLM for LoRA direct loading!
-    #         prepare_vllm_lora_loading(model)
-    #     pass
-    #     load_lora_directly(model)
-    #     return model.saved_vllm_lora_request
-    # pass
 
     # All Unsloth Zoo code licensed under LGPLv3
     global LORA_REQUEST_ID
@@ -7296,13 +9854,53 @@ def load_lora(model, save_directory, load_tensors = False, lora_request_id = Non
     if lora_request_id is None:
         lora_request_id = LORA_REQUEST_ID
 
+    scope = _rollout_scope(getattr(model, "vllm_engine", None)) if load_tensors else None
+    gathered = load_tensors and _fsdp2_merged_rollout_gather(model, scope)
     state = prepare_merged_rollout(model) if load_tensors else None
     if state is not None: return _MergedLoRARequest(state, save_directory)
-    return _build_lora_request(model, save_directory, load_tensors, lora_request_id)
+    if scope is None: return _build_lora_request(model, save_directory, load_tensors, lora_request_id, reuse_gathered = gathered)
+    # Same adapter for the whole scope: one name, so vLLM's prefix cache carries over between its calls.
+    key = ("lora", id(model), save_directory)
+    if key not in scope.requests:
+        scope.requests[key] = _build_lora_request(
+            model, save_directory, load_tensors, lora_request_id, reuse_gathered = gathered,
+        )
+    return scope.requests[key]
 pass
 
 
-def _build_lora_request(model, save_directory, load_tensors, lora_request_id, exclude = None):
+def _fsdp2_merged_rollout_gather(model, scope = None):
+    """Gather here, where every rank calls load_lora, so generate never gathers. Once per scope (ranks may run
+    different turn counts); skipped where nothing folds. True when the gather is current."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    if not (_fsdp2_merged_rollout_requested() and _merged_rollout_enabled()): return False
+    if not getattr(getattr(model, "vllm_engine", None), "_unsloth_merged_rollout_wrapped", False): return False
+    if _is_bitsandbytes_quantized(model) or \
+        getattr(getattr(model, "config", None), "quantization_config", None) is not None:
+        return False
+    if not _lora_is_sharded(model): return False
+    key = ("fsdp2_gather", id(model))
+    if scope is not None and key in scope.requests: return True
+    with torch.inference_mode(False):
+        _lora_state_dict(model)
+    if scope is not None: scope.requests[key] = True
+    return True
+pass
+
+
+def _lora_tensors_for_vllm(model, reuse_gathered = False):
+    """_lora_state_dict with stacked expert LoRA as views of one clone per stack (vLLM only reads them)."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    try:
+        from unsloth_zoo.temporary_patches.moe_grouped_modulelist import packed_stacked_state_dict
+    except Exception:
+        packed_stacked_state_dict = contextlib.nullcontext
+    with packed_stacked_state_dict():
+        return _lora_state_dict(model, reuse_gathered)
+pass
+
+
+def _build_lora_request(model, save_directory, load_tensors, lora_request_id, exclude = None, reuse_gathered = False):
     # All Unsloth Zoo code licensed under LGPLv3
     global LORA_REQUEST_ID
     if not load_tensors and not os.path.exists(save_directory):
@@ -7310,9 +9908,8 @@ def _build_lora_request(model, save_directory, load_tensors, lora_request_id, ex
 
     from vllm.lora.request import LoRARequest
     if load_tensors:
-        # We extract it directly from the model's state_dict
         peft_config = _live_lora_config(model, save_directory)
-        state_dict = {k.replace(".default", ""):v for k, v in _lora_state_dict(model).items()}
+        state_dict = _strip_lora_adapter_name(_lora_tensors_for_vllm(model, reuse_gathered), _lora_adapter_name(model))
         if exclude:
             # Folded into the base weights already: sending them too would apply the delta twice.
             state_dict = {k: v for k, v in state_dict.items() if re.split(r"\.lora_[AB]\.", k)[0] not in exclude}
@@ -7325,7 +9922,6 @@ def _build_lora_request(model, save_directory, load_tensors, lora_request_id, ex
         state_dict = _pad_lone_moe_expert_lora(model, state_dict)
 
         lora_request = LoRARequest(str(lora_request_id), lora_request_id, lora_tensors = state_dict, lora_config = peft_config)
-        # Commented-out LoRA warm-up: a generate call on the prompt Hi! with the lora_request.
     else:
         _check_lora_rank_fits(model, save_directory)
         # Same checks on the path branch, read off the checkpoint header.
@@ -7354,7 +9950,6 @@ def _build_lora_request(model, save_directory, load_tensors, lora_request_id, ex
     pass
 
     LORA_REQUEST_ID += 1
-    # Commented-out: would set model.vllm_engine.vllm_lora_request to the current LoRA request.
     return lora_request
 pass
 
@@ -7365,6 +9960,8 @@ def generate_batches(llm, inputs, n_batches = None, lora_request = None, *args, 
     if n_batches is None:
         if "UNSLOTH_VLLM_BATCHES" in os.environ:
             n_batches = int(os.environ["UNSLOTH_VLLM_BATCHES"])
+        elif getattr(llm, "_unsloth_batches", None) is not None:
+            n_batches = llm._unsloth_batches
         else:
             free_memory, total_memory = get_mem_info()
             total_memory_gb = round(total_memory / 1024 / 1024 / 1024, 2)
@@ -7372,8 +9969,10 @@ def generate_batches(llm, inputs, n_batches = None, lora_request = None, *args, 
             elif total_memory_gb <= 16: n_batches = llm.approx_max_num_seqs // 5
             elif total_memory_gb <= 24: n_batches = llm.approx_max_num_seqs // 2
             else: n_batches = llm.approx_max_num_seqs
-
-            os.environ["UNSLOTH_VLLM_BATCHES"] = str(n_batches)
+            # Small engines round to 0; keep the width on the engine, not the environment.
+            n_batches = max(n_batches, 1)
+            try: llm._unsloth_batches = n_batches
+            except Exception: pass
 
             if n_batches != llm.approx_max_num_seqs:
                 print(f"Unsloth: Will use {n_batches} batches to reduce memory usage for generation!")
@@ -7398,7 +9997,6 @@ def delete_vllm(llm = None):
     global _UNSLOTH_FLASHINFER_UNUSABLE, _UNSLOTH_FLASHINFER_BLOCK_OWNERS
     if _UNSLOTH_FLASHINFER_BLOCK_OWNERS > 0:
         _UNSLOTH_FLASHINFER_BLOCK_OWNERS -= 1
-    # Only once the last engine that needed it is gone.
     if _UNSLOTH_FLASHINFER_BLOCK_OWNERS == 0:
         _unblock_flashinfer_import()
         _UNSLOTH_FLASHINFER_UNUSABLE = False
@@ -7407,7 +10005,6 @@ def delete_vllm(llm = None):
         destroy_model_parallel,
         destroy_distributed_environment,
     )
-    # Delete the llm object and free the memory
     destroy_model_parallel()
     destroy_distributed_environment()
     if llm is not None:
@@ -7690,7 +10287,6 @@ def _test_is_same_vlm(model, new_model, processor, test_backward=False):
         original_outputs.loss.backward()
         new_outputs.loss.backward()
 
-        # Compare backward gradient statistics
         matches = []
         mismatches = []
         for layer_name in original_model_stats['backward'].keys():

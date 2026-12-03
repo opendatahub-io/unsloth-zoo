@@ -24,7 +24,10 @@ __all__ = [
 ]
 
 from typing import Union, Callable, Optional, List, Dict
+import contextlib as _contextlib
+import functools as _functools
 import itertools as _itertools
+import json as _json
 from bisect import bisect_left as _bisect_left
 import torch
 
@@ -51,13 +54,11 @@ def _longest_common_sublist(lists):
         """Return (exists, sublist) for a common sublist of `length`."""
         common = set()
         first = lists[0]
-        # All sublists of `length` from the first list
         for i in range(len(first) - length + 1):
             sub = tuple(first[i:i + length])
             common.add(sub)
         pass
 
-        # Keep only sublists also present in every remaining list
         for lst in lists[1:]:
             current = set()
             for i in range(len(lst) - length + 1):
@@ -88,6 +89,23 @@ def _longest_common_sublist(lists):
 pass
 
 
+def _without_dummy_prefix(ids, text, tokenizer):
+    """Drop a bare leading SentencePiece dummy-prefix piece from a standalone tokenization.
+
+    transformers 5 SentencePiece tokenizers prepend a lone "\u2581" to text that starts with a byte-fallback
+    character (Zephyr "\n<|assistant|>\n" -> "\u2581", "<0x0A>", "<", ...). Mid-text, after the previous turn,
+    the marker never carries it, so a core that keeps it matches nothing. Text that starts with a space keeps it.
+    """
+    if len(ids) < 2 or text.startswith(" "):
+        return ids
+    try:
+        first = tokenizer.convert_ids_to_tokens(ids[0])
+    except Exception:
+        return ids
+    return ids[1:] if first == "\u2581" else ids
+pass
+
+
 def _find_common_token_ids(component, tokenizer, force_match = False):
     """Find the middle-most repeated token sequence for a chat component.
 
@@ -110,31 +128,28 @@ def _find_common_token_ids(component, tokenizer, force_match = False):
     if not force_match:
         for left in range(3):
             for right in range(3):
-                x = left*left_text + stripped + right*right_text
-                x = tokenizer(x, add_special_tokens = False).input_ids
-                all_input_ids.append(x)
+                text = left*left_text + stripped + right*right_text
+                x = tokenizer(text, add_special_tokens = False).input_ids
+                all_input_ids.append(_without_dummy_prefix(x, text, tokenizer))
 
-                x = left*"\n" + stripped + right*"\n"
-                x = tokenizer(x, add_special_tokens = False).input_ids
-                all_input_ids.append(x)
+                text = left*"\n" + stripped + right*"\n"
+                x = tokenizer(text, add_special_tokens = False).input_ids
+                all_input_ids.append(_without_dummy_prefix(x, text, tokenizer))
     else:
         x = tokenizer(component, add_special_tokens = False).input_ids
-        all_input_ids.append(x)
+        all_input_ids.append(_without_dummy_prefix(x, component, tokenizer))
     pass
 
     substring = _longest_common_sublist([x + [0] for x in all_input_ids])
 
-    # substring == [0] may just be the original single token.
-    # Fixes https://github.com/unslothai/unsloth/issues/1290
-    # Mistral [INST] [/INST] singular tokens break since we output [0] but need [3] [4].
+    # [0] may be a real token (Mistral); fixes https://github.com/unslothai/unsloth/issues/1290
     if substring == [0] and len(all_input_ids[0]) == 1:
         single_token = all_input_ids[0][0]
         if all(single_token in x for x in all_input_ids):
             substring = [single_token]
     pass
 
-    # If substring is original input_ids + [0], keep the original. Happens when
-    # the chat template uses no newlines/spaces (e.g. Phi-4).
+    # Keep original when substring is input_ids + [0]: no newlines/spaces in template (Phi-4).
     if (len(set(str(x) for x in all_input_ids)) == 1) and \
         (len(all_input_ids[0]) + 1 == len(substring)) and \
         (all_input_ids[0] == substring[:-1]):
@@ -142,31 +157,21 @@ def _find_common_token_ids(component, tokenizer, force_match = False):
         substring = all_input_ids[0]
     pass
 
-    # Recover optional left/right tokens around the matched core. `substring` carries
-    # an appended [0] sentinel, so it need not be a sublist of `original`; track the
-    # match index explicitly rather than letting the loop fall through (which sliced
-    # at the last index, or left `j` unbound on an empty tokenization).
-    original = tokenizer(component, add_special_tokens = False).input_ids
+    # [0] sentinel: substring may not be a sublist, so track the match in where (loop j can be
+    # unbound).
+    original = _without_dummy_prefix(tokenizer(component, add_special_tokens = False).input_ids, component, tokenizer)
     where = -1
     for j in range(len(original)):
         if original[j : j + len(substring)] == substring:
             where = j
             break
     if where == -1:
-        # The core was never located in the component's own tokenization, so it was
-        # never verified against real tokenizer output. It can be the bare [0]
-        # sentinel, or a real token with that sentinel glued on (Phi-3 gives
-        # [32010, 0] for a marker that tokenizes to [32010]). Returning it either
-        # makes A_first == 0 and matches every <unk>/<pad>/"!" in the corpus, or
-        # matches nothing and masks the whole dataset. Report no core instead, which
-        # both empty-core guards downstream already handle. Only force_match = False
-        # gets here: with force_match = True the core is the component's own
-        # tokenization, so it is always located at index 0.
+        # A core not located in its own component tokenization is unverified (bare [0] or glued,
+        # e.g. Phi-3 [32010, 0]); it matches every <unk>/<pad>, so report no core.
         return [], [], []
     optional_left  = original[:where]
     optional_right = original[where+len(substring):]
-    # Plain-text marker edges can BPE-merge with the next message (aya-vision-32b: ">" + "\\sigma" -> ">\\"),
-    # so make them optional, but only while an added token anchors the core: "Q:" -> "Q" hits user text.
+    # Edges may BPE-merge (aya-vision-32b): optional only if an added token anchors the core.
     start, end = _stable_marker_edges(component, original, tokenizer)
     new_start, new_end = max(where, start), min(where + len(substring), end)
     if new_end > new_start and (new_start, new_end) != (where, where + len(substring)):
@@ -190,7 +195,8 @@ def _stable_marker_edges(component, original, tokenizer):
         return start, end
     try:
         for c in _MARKER_EDGE_PROBES:
-            right = tokenizer(component + c, add_special_tokens = False).input_ids
+            # Normalized like `original`, or a dropped dummy-prefix piece offsets every comparison.
+            right = _without_dummy_prefix(tokenizer(component + c, add_special_tokens = False).input_ids, component + c, tokenizer)
             k = 0
             while k < min(n, len(right)) and right[k] == original[k]: k += 1
             end = min(end, k)
@@ -291,6 +297,12 @@ def get_chat_template_parts(tokenizer):
     tail = lambda s: s[s.rfind(U) + len(U):] if U in s else ""
     _gen_on, _gen_off = render(end_user, True), render(end_user, False)
     asst_header = "" if _gen_on == _gen_off else strip_shared(tail(_gen_on), tail(_gen_off))[0]
+    # The user turn's terminator can be plain text (Apriel "\n<|end|>\n", where <|end|> is not an
+    # added token), which strip_shared keeps, gluing it onto the header. When the generation prompt
+    # only appends to the terminator, the header is exactly what it appends.
+    if asst_header and tail(_gen_off) and tail(_gen_on).startswith(tail(_gen_off)) and \
+        tail(_gen_on)[len(tail(_gen_off)):].strip():
+        asst_header = tail(_gen_on)[len(tail(_gen_off)):]
     user_term = tail(_gen_off)
     _rest = user_term
     while _rest:
@@ -315,8 +327,60 @@ def get_chat_template_parts(tokenizer):
         # anchor (e.g. "\n### Human:") instead of being glued to eos and dropped, which
         # left a bare marker that could match inside message content. strip_lead skips
         # empty prefixes, so an unset eos never strips a bare "\n".
+        # Leading special tokens shared by both gaps are an end-of-message token closing both
+        # the user and the assistant turn (gpt-oss "<|end|>", Inkling-2 "<|end_message|>"): they
+        # belong to the previous turn, not to either role marker, so drop them. When the
+        # generation prompt exposes the assistant header, it marks where the role marker starts
+        # (gpt-oss "<|start|>assistant"). Otherwise peel shared special tokens one at a time,
+        # stopping at a token that opens the conversation (a role opener such as "<|start|>").
+        # Plain-text shared runs (a bare "\n") are kept as anchors.
+        # The header may also run past the gap (Olmo-3-Think "<|im_start|>assistant\n<think>").
+        _p = -1
+        if asst_header:
+            _q = 0
+            while _q < len(resp_gap):
+                _r = resp_gap[_q:]
+                if _q and (_r.startswith(asst_header) or asst_header.startswith(_r)) and \
+                    any(s in _r for s in specials):
+                    _p = _q; break
+                _t = next((s for s in specials if _r.startswith(s)), None) or \
+                     (re.match(r"\s+", _r) and re.match(r"\s+", _r).group())
+                if not _t: break
+                _q += len(_t)
+        _lead = resp_gap[:_p] if _p > 0 else ""
+        if _lead and instr_gap.startswith(_lead) and any(s in _lead for s in specials):
+            resp_gap, instr_gap = resp_gap[_p:], instr_gap[_p:]
+        elif not asst_header:
+            _open = strip_lead(full, bos).lstrip()
+            _open = next((s for s in specials if _open.startswith(s)), None)
+            while True:
+                _t = next((s for s in specials if resp_gap.startswith(s)), None)
+                if not _t or _t == _open or not instr_gap.startswith(_t): break
+                if len(_t) >= len(resp_gap) or len(_t) >= len(instr_gap): break
+                resp_gap, instr_gap = resp_gap[len(_t):], instr_gap[len(_t):]
         response_part    = strip_lead(resp_gap, " ", "\t", eos, bos)
         instruction_part = strip_lead(instr_gap, " ", "\t", eos, bos)
+        # bos can itself open every user turn (Hunyuan "<|eos|><|startoftext|>"): keep it then.
+        if not instruction_part.strip():
+            instruction_part = strip_lead(instr_gap, " ", "\t", eos)
+
+    # The instruction marker must start at the user role marker: any leading special tokens that
+    # do not open the first user turn close the previous assistant turn (an end-of-turn token
+    # that is not eos), and masking them means the model never learns to stop. Trim the longest
+    # such run whose remainder (still holding a special token) is how the first user turn opens.
+    # Whitespace is peeled only to reach a later special token.
+    _first_user = full[:full.find(U)]
+    _k = 0
+    while _k < len(instruction_part):
+        _rem = instruction_part[_k:]
+        if _first_user.endswith(_rem) and any(s in _rem for s in specials):
+            # Only drop runs holding an end token; a bare leading newline is an anchor.
+            if _k and any(s in instruction_part[:_k] for s in specials): instruction_part = _rem
+            break
+        _t = next((s for s in specials if _rem.startswith(s)), None) or \
+             (re.match(r"\s+", _rem) and re.match(r"\s+", _rem).group())
+        if not _t: break
+        _k += len(_t)
 
     # Command A Vision splits the terminator with an image: "<|END_TEXT|><|IMG_PATCH|><|END_OF_TURN_TOKEN|>".
     if user_term and response_part.startswith(user_term) and len(user_term) < len(response_part):
@@ -461,8 +525,7 @@ def _labels_are_token_level(dataset, sample):
     # No usable features: an in-memory dict-of-lists, or an IterableDataset.
     value = sample.get("labels") if isinstance(sample, dict) else None
     if value is None:
-        # Scan for the first non-null row, capped so a streaming or huge split
-        # is not walked end to end for a column verdict.
+        # Scan for a non-null row, capped so a streaming or huge split is not walked whole.
         try:
             for i, row in enumerate(dataset):
                 if i >= 100: break
@@ -471,8 +534,7 @@ def _labels_are_token_level(dataset, sample):
                 if value is not None: break
         except Exception: value = None
     if value is None: return None
-    # A string/bytes `labels` is a class NAME, not tokens; it can never be
-    # supervision, so it goes with the other raw columns.
+    # A string/bytes labels value is a class name, never supervision; treat it as a raw column.
     if isinstance(value, (str, bytes)): return False
     try:
         len(value)
@@ -567,9 +629,7 @@ def _keep_media_columns(trainer, keys):
         pass
 
 
-# Every suffix a missing entry costs is a VLM row silently trained as text,
-# so cover the modern web formats too (`.avif` is what most image CDNs serve
-# now) and the older spellings of the ones already here.
+# Missing suffixes train VLM rows as text silently; include modern (.avif) and older spellings.
 _MEDIA_SUFFIXES = (
     ".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".apng", ".gif", ".bmp", ".dib",
     ".webp", ".avif", ".tif", ".tiff", ".svg", ".heic", ".heif", ".heics",
@@ -592,15 +652,12 @@ def _looks_like_media_value(value, _depth = 0):
     if not isinstance(value, str): return False
     text = value.strip().lower()
     if text.startswith(("data:image/", "data:video/", "data:audio/")): return True
-    # Drop a query string/fragment: `.../cat.jpg?width=64`.
     for sep in ("?", "#"):
         text = text.split(sep, 1)[0]
     return text.endswith(_MEDIA_SUFFIXES)
 
 
-# The prose that goes WITH the media. Tokenizer outputs live in `_TEXT_COLUMNS`;
-# these are the raw columns a vision collator still has to read, and a keep-list
-# that held the image but not its prompt left that collator nothing to tokenize.
+# Raw text companions the vision collator reads; an image alone leaves nothing to tokenize.
 _RAW_TEXT_COMPANION_COLUMNS = frozenset((
     "text", "texts", "prompt", "prompts", "question", "questions",
     "caption", "captions", "instruction", "instructions", "input", "inputs",
@@ -636,24 +693,17 @@ class _MediaAwareCollator:
                  companion_keys = ()):
         self.text = text
         self.media = media
-        # Kept so the media collator can read the prompt beside its image, and
-        # stripped again on the text path, which cannot tensorize a raw string.
-        # Lowercased: `_keep` below tests `key.lower()`, and unlike the other two
-        # sets this one carries the caller's own `dataset_text_field`. A
-        # mixed-case one (`Body`) never matched, so the raw string it names
-        # survived into a text batch and `DataCollatorForSeq2Seq` died on it.
+        # Kept for the media collator, stripped on the text path; lowercased because _keep tests
+        # key.lower(), and a mixed-case dataset_text_field (Body) never matched, so
+        # DataCollatorForSeq2Seq died on its raw string.
         self.companion_keys = frozenset(
             k.lower() if isinstance(k, str) else k for k in companion_keys)
-        # Split, not merged: an ambiguous name is decided by its value below,
-        # and folding the two would match `url` on the name alone.
+        # Split: ambiguous keys are judged by value, since folding matches url by name alone.
         self.ambiguous_keys = frozenset(ambiguous_keys)
         self.media_keys = frozenset(media_keys) - self.ambiguous_keys
 
-    # Raw conversational columns. Their images sit INSIDE the value, as
-    # `{"type": "image", ...}` parts, so no top-level key names them and a batch
-    # of them went to the text collator that cannot read the conversation at all,
-    # let alone its images. Routed to the media collator on the column's
-    # presence: that collator handles this TRL format, and the text one cannot.
+    # Images sit in typed content parts, so no top-level key names them; route on the column
+    # presence to the media collator, since the text collator cannot read conversations.
     _CONVERSATION_KEYS = frozenset((
         "messages", "conversations", "conversation", "chat",
     ))
@@ -664,10 +714,8 @@ class _MediaAwareCollator:
             for k in keys:
                 if not isinstance(k, str): continue
                 lowered = k.lower()
-                # An ambiguous name is weighed by its VALUE, the same trade the
-                # initial-split guard makes: `path`/`url` is a media reference
-                # or ordinary provenance, and matching the name alone would send
-                # every row carrying a plain URL to the vision collator.
+                # Ambiguous names (path/url) are judged by value: name alone would send every plain
+                # URL to vision.
                 if lowered in self.ambiguous_keys:
                     if _looks_like_media_value(feature.get(k)): return True
                     continue
@@ -679,21 +727,9 @@ class _MediaAwareCollator:
     def __call__(self, features):
         if self._has_media(features):
             return self.media(features)
-        # Strip what only the MEDIA path wanted kept. The signature whitelist is
-        # global, so a benign `url`/`path`/`prompt`/`content` column now survives
-        # unused-column removal for every split -- and the text collator
-        # tensorizes every key it is handed, so a retained string kills the
-        # batch. Removed here, not from the keep-list: the media path still
-        # needs those columns, and this is the only point that knows which path
-        # a batch took. Copies, so the caller's rows are left alone.
-        # By VALUE for the ambiguous and companion names, not by name alone. Both
-        # sets are ordinary English words, so under `remove_unused_columns=False`
-        # a caller's tensorizable auxiliary input called `output` or `content`
-        # was dropped from every text batch and its custom `compute_loss` never
-        # saw it. What the text collator cannot stack is a raw STRING; a number
-        # or a tensor under the same name is a model input and stays.
-        # The media names go on sight: they are never model inputs, and a text
-        # batch is one `_has_media` already declined to call multimodal.
+        # Drops media-only columns from text batches (global whitelist keeps them): ambiguous or
+        # companion names by value (raw strings only), media names on sight; media path needs them;
+        # remove_unused_columns=False keeps tensor or number output.
         maybe = self.ambiguous_keys | self.companion_keys
         def _keep(key, value):
             if not isinstance(key, str): return True
@@ -708,8 +744,7 @@ class _MediaAwareCollator:
         return self.text(stripped)
 
     def __getattr__(self, attribute):
-        # Only for names this class does not define; `text` is set in __init__,
-        # so this cannot recurse through it.
+        # Only for undefined names; text is set in __init__, so this cannot recurse.
         if attribute.startswith("__"): raise AttributeError(attribute)
         return getattr(self.__dict__["text"], attribute)
 pass
@@ -786,6 +821,74 @@ class _KeepUnlistedRows:
 pass
 
 
+class _ResponseMasker:
+    """train_on_responses_only(return_function = True): the masking closure plus the arguments it was built
+    from. Pickles as those arguments and rebuilds the closure on load, for spawn DataLoader workers."""
+
+    def __init__(self, function, arguments):
+        self.function = function
+        self.arguments = arguments
+
+    def __call__(self, *args, **kwargs):
+        return self.function(*args, **kwargs)
+
+    def __reduce__(self):
+        return (_rebuild_response_masker, (self.arguments,))
+pass
+
+
+def _rebuild_response_masker(arguments):
+    return train_on_responses_only(None, **arguments)
+pass
+
+
+@_contextlib.contextmanager
+def rank_zero_first(dataset):
+    """On a multi-rank run, rank 0 runs the body first and the other ranks after it, so their
+    `map` calls load the Arrow cache rank 0 wrote instead of recomputing it (the window TRL's own
+    `_prepare_dataset` runs in). Only for a file-backed split: an in-memory one writes no cache,
+    so waiting would just serialise the ranks. Rank 0 reaches the barrier even when the body
+    raises, so the other ranks run it and raise too instead of hanging at the barrier."""
+    try:
+        import torch.distributed as dist
+        active = (
+            dist.is_available()
+            and dist.is_initialized()
+            and dist.get_world_size() > 1
+            and bool(getattr(dataset, "cache_files", None))
+        )
+    except Exception:
+        active = False
+    if not active:
+        yield
+        return
+    is_main = dist.get_rank() == 0
+    if not is_main:
+        dist.barrier()
+    try:
+        yield
+    finally:
+        if is_main:
+            dist.barrier()
+pass
+
+
+def rank_zero_first_prepare(prepare):
+    """Wrap a trainer's `_prepare_dataset(dataset, ...)` in `rank_zero_first(dataset)`."""
+    if getattr(prepare, "_unsloth_rank_zero_first", False):
+        return prepare
+
+    @_functools.wraps(prepare)
+    def prepare_rank_zero_first(*args, **kwargs):
+        dataset = args[0] if args else kwargs.get("dataset")
+        with rank_zero_first(dataset):
+            return prepare(*args, **kwargs)
+
+    prepare_rank_zero_first._unsloth_rank_zero_first = True
+    return prepare_rank_zero_first
+pass
+
+
 def train_on_responses_only(
     trainer,
     instruction_part  = None,
@@ -812,6 +915,7 @@ def train_on_responses_only(
     tokenization equals the standalone one.
     """
     # All Unsloth Zoo code licensed under LGPLv3
+    _auto_parts = False
     if trainer is not None:
         try:
             from unsloth_zoo.mlx.trainer import (
@@ -835,6 +939,8 @@ def train_on_responses_only(
 
     if tokenizer is None and trainer is not None:
         tokenizer = trainer.processing_class if hasattr(trainer, "processing_class") else trainer.tokenizer
+    # As given (before auto-detect / the tokenizer's preset parts): what a pickled masker is rebuilt from.
+    _given_instruction_part, _given_response_part = instruction_part, response_part
     # Keep the original object (may be a VLM processor) so auto-detect can read a
     # chat template that lives only on the processor; the matcher uses the inner one.
     processor = tokenizer
@@ -846,6 +952,7 @@ def train_on_responses_only(
         if instruction_part is None and response_part is None:
             # Neither given: auto-detect both from the chat template
             instruction_part, response_part = get_chat_template_parts(processor)
+            _auto_parts = True
             print(f"Unsloth: Auto-detected instruction_part = {repr(instruction_part)} and response_part = {repr(response_part)}")
         elif instruction_part is None or response_part is None:
             raise ValueError("Unsloth: Give both instruction_part and response_part, or neither to auto-detect!")
@@ -914,13 +1021,62 @@ def train_on_responses_only(
     bos_token_id = getattr(tokenizer, "bos_token_id", None)
     eos_token_id = getattr(tokenizer, "eos_token_id", None)
 
+    # The special tokens every rendered conversation opens with act like a bos: they start a new
+    # packed sample. GLM-4.x opens with "[gMASK]<sop>" (no bos_token, no assistant end token), so
+    # without this the last answer of a row ran into the next sample's system prompt.
+    sample_start = []
+    try:
+        _render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
+        if getattr(_render_tok, "chat_template", None) is not None:
+            _probe = "⁠SAMPLEPROBE⁠"
+            _text  = _render_tok.apply_chat_template([{"role": "user", "content": _probe}], tokenize = False)
+            _text  = _text[:_text.find(_probe)] if _probe in _text else ""
+            for i in (tokenizer(_text, add_special_tokens = False).input_ids if _text else []):
+                if i not in special_ids or not getattr(added_tokens.get(i), "content", "").strip(): break
+                # Stop at the first role marker: only what precedes every role opens a sample.
+                if i in (Q_first, A_first) or (message_start and i == message_start[0]): break
+                sample_start.append(i)
+    except Exception:
+        sample_start = []
+    # Only a prefix no marker already handles, and never one that begins a role marker.
+    if not sample_start or sample_start[0] in (A_first, Q_first, bos_token_id, eos_token_id) or \
+        (message_start and sample_start[0] == message_start[0]):
+        sample_start = []
+
     # Every boundary test below fires only on one of these ids: one set lookup per token
     # replaces four comparisons, over every token of every row.
     boundary_first = {A_first}
     if bos_token_id is not None: boundary_first.add(bos_token_id)
     if eos_token_id is not None: boundary_first.add(eos_token_id)
     if message_start: boundary_first.add(message_start[0])
+    if sample_start:  boundary_first.add(sample_start[0])
+    token_ids = {getattr(t, "content", None): i for i, t in added_tokens.items()}
+    # GLM-4.x opens a tool result with its own role token, which ends the assistant span like <|user|>.
+    role_stop_ids = {token_ids[t] for t in ("<|observation|>",) if t in token_ids} - boundary_first
+    boundary_first |= role_stop_ids
     inner_stop_ids = tuple(boundary_first | {Q_first})
+
+    # Mistral: the answer after a tool result follows [/TOOL_RESULTS] with no [/INST]; it runs to eos.
+    resume_id = token_ids.get("[/TOOL_RESULTS]")
+    resume_stop_ids = frozenset(inner_stop_ids) | {token_ids.get("[TOOL_RESULTS]")}
+    # Harmony (gpt-oss): the auto-detected marker is the final channel, but a tool call
+    # "<|start|>assistant to=functions.x ... <|call|>" is the model's output too.
+    harmony_call = None
+    if _auto_parts and "<|call|>" in token_ids and "<|start|>" in token_ids:
+        _assistant = tokenizer("<|start|>assistant", add_special_tokens = False).input_ids
+        if _assistant and _assistant[0] == token_ids["<|start|>"] and A_must[:len(_assistant)] == _assistant:
+            harmony_call = (token_ids["<|call|>"], token_ids["<|start|>"], _assistant)
+
+    # Gemma 4 and FunctionGemma render a tool result inside the model's own turn. Generation stops at the
+    # opening marker and the tool writes the rest, so a response span must not train past it.
+    tool_result_ids = [
+        (token_ids[opener], token_ids[closer], token_ids.get(turn))
+        for opener, closer, turn in (
+            ("<|tool_response>", "<tool_response|>", "<|turn>"),
+            ("<start_function_response>", "<end_function_response>", "<start_of_turn>"),
+        )
+        if opener in token_ids and closer in token_ids
+    ]
 
     torch_Tensor = torch.Tensor
     torch_int64  = torch.int64
@@ -946,6 +1102,43 @@ def train_on_responses_only(
     mask_out_firsts  = frozenset(mask_out_lookup) if len(mask_out_lookup) > 4 else None
 
     def _train_on_responses_only(examples):
+        # Packed rows (TRL's seq_lengths): mask each document alone, as if unpacked.
+        seq_lengths_ = examples.get("seq_lengths") if hasattr(examples, "get") else None
+        if seq_lengths_ is None:
+            return _train_on_rows(examples)
+        input_ids_ = examples["input_ids"]
+        use_tensors = type(input_ids_) is torch_Tensor
+        rows_ = input_ids_.tolist() if hasattr(input_ids_, "tolist") else input_ids_
+        old_ = examples.get("labels")
+        if old_ is not None and hasattr(old_, "tolist"):
+            old_ = old_.tolist()
+        docs, doc_labels, splits = [], [], []
+        for r, (row, lengths) in enumerate(zip(rows_, seq_lengths_)):
+            # None: an unpacked row beside packed ones (concatenate_datasets fills the column).
+            if lengths is None:
+                lengths = [len(row)]
+            lengths = [int(x) for x in (lengths.tolist() if hasattr(lengths, "tolist") else lengths)]
+            if sum(lengths) != len(row):
+                lengths = [len(row)]
+            start = 0
+            for length in lengths:
+                docs.append(row[start : start + length])
+                if old_ is not None:
+                    doc_labels.append(None if old_[r] is None else old_[r][start : start + length])
+                start += length
+            splits.append(len(lengths))
+        batch = {"input_ids": docs}
+        if old_ is not None:
+            batch["labels"] = doc_labels
+        masked = _train_on_rows(batch)["labels"]
+        out, i = [], 0
+        for count in splits:
+            out.append([t for doc in masked[i : i + count] for t in doc])
+            i += count
+        return {"labels": torch.tensor(out, dtype = torch.int64) if use_tensors else out}
+    pass
+
+    def _train_on_rows(examples):
         input_ids_ = examples["input_ids"]
         use_tensors = False
         if type(input_ids_) is torch_Tensor:
@@ -1029,9 +1222,11 @@ def train_on_responses_only(
                             if token == eos_token_id:
                                 spans.append((assistant_k, j + 1))
                                 break
-                            if token == bos_token_id or \
+                            if token == bos_token_id or token in role_stop_ids or \
                                 (message_start and token == message_start[0] and \
                                  input_ids[j : j + len(message_start)] == message_start) or \
+                                (sample_start and token == sample_start[0] and \
+                                 input_ids[j : j + len(sample_start)] == sample_start) or \
                                 (token == A_first and input_ids[j : j + len_A_must] == A_must):
                                 spans.append((assistant_k, j))
                                 # Revisit the boundary so a following assistant is not skipped.
@@ -1072,6 +1267,23 @@ def train_on_responses_only(
                 j += 1
             pass
 
+            if resume_id is not None and resume_id in input_ids:
+                for c in [i for i, t in enumerate(input_ids) if t == resume_id]:
+                    j = c + 1
+                    while j < n and input_ids[j] not in resume_stop_ids: j += 1
+                    if j < n and input_ids[j] == eos_token_id: j += 1
+                    if j > c + 1: spans.append((c + 1, j))
+                spans.sort()
+            if harmony_call is not None and harmony_call[0] in input_ids:
+                call_id, start_id, assistant_ids = harmony_call
+                for c in [i for i, t in enumerate(input_ids) if t == call_id]:
+                    s = c - 1
+                    while s >= 0 and input_ids[s] != start_id: s -= 1
+                    k = s + len(assistant_ids)
+                    if s >= 0 and k < c and list(input_ids[s : k]) == assistant_ids:
+                        spans.append((k, c + 1))
+                spans.sort()
+
             # Apply labels (last assistant turn only when last_response_only).
             # spans[-1:] is [] when no assistant turn was found, so such samples
             # stay fully masked at -100.
@@ -1081,6 +1293,22 @@ def train_on_responses_only(
                     labels[assistant_k : user_j] = input_ids [assistant_k : user_j]
                 else:
                     labels[assistant_k : user_j] = old_labels[assistant_k : user_j]
+
+            # A result runs through its closing marker, or up to the next turn when the call was never
+            # answered. The model emits only the first opener: one directly after a result's closer is the
+            # tool's next result (several calls in one turn), so it is masked as well.
+            for opener, closer, turn in tool_result_ids:
+                if opener not in input_ids: continue
+                row = input_ids if is_list else list(input_ids)
+                starts = [i for i, t in enumerate(row) if t == opener]
+                stop = -1
+                for start, limit in zip(starts, starts[1:] + [n]):
+                    first = start if start == stop else start + 1
+                    try: stop = row.index(closer, start + 1, limit) + 1
+                    except ValueError:
+                        try: stop = row.index(turn, start + 1, limit)
+                        except ValueError: stop = limit
+                    labels[first : stop] = [-100] * (stop - first)
 
             # Outside kept spans labels are already -100, so masking everywhere is safe.
             if mask_out_lookup:
@@ -1105,7 +1333,18 @@ def train_on_responses_only(
         return { "labels" : torch.tensor(all_labels, dtype = torch.int64) if use_tensors else all_labels }
     pass
     if return_function:
-        return _train_on_responses_only
+        # Picklable: spawn DataLoader workers pickle the collator holding this masker (a local closure
+        # cannot be pickled); the worker rebuilds it from the same arguments.
+        return _ResponseMasker(_train_on_responses_only, dict(
+            instruction_part   = _given_instruction_part,
+            response_part      = _given_response_part,
+            force_match        = force_match,
+            tokenizer          = processor,
+            return_function    = True,
+            num_proc           = num_proc,
+            last_response_only = last_response_only,
+            mask_out_tokens    = mask_out_tokens,
+        ))
 
     _num_proc_was_auto = num_proc is None or type(num_proc) is not int
     if _num_proc_was_auto:
@@ -2262,12 +2501,14 @@ def train_on_responses_only(
                 columns = getattr(dataset, "_format_columns", fmt.get("columns")),
                 output_all_columns = fmt.get("output_all_columns", False),
             )
-        dataset = _maybe_tokenize_dataset(dataset)
-        if isinstance(dataset, IterableDataset):
-            dataset = dataset.map(_train_on_responses_only, batch_size = _iterable_batch_size(dataset), batched = True)
-        else:
-            dataset = dataset.map(_train_on_responses_only, batched = True, num_proc = _effective_num_proc(dataset))
-        return _filter_fully_masked(dataset, dataset_name)
+        # Rank 0 first on a file-backed split: the other ranks then load its cached maps.
+        with rank_zero_first(dataset):
+            dataset = _maybe_tokenize_dataset(dataset)
+            if isinstance(dataset, IterableDataset):
+                dataset = dataset.map(_train_on_responses_only, batch_size = _iterable_batch_size(dataset), batched = True)
+            else:
+                dataset = dataset.map(_train_on_responses_only, batched = True, num_proc = _effective_num_proc(dataset))
+            return _filter_fully_masked(dataset, dataset_name)
     pass
 
     # Map both splits before assigning: a raise on eval must not leave train half-masked for a retry.
@@ -2338,10 +2579,26 @@ def train_on_responses_only(
         # DataCollatorForTokenClassification carrying `padding = "max_length"` is
         # a separate class, not a subclass, so an isinstance check on that one
         # class dropped its settings and silently turned the run into a
-        # dynamically padded one. Ask whether the fields are there.
-        _padding_class = _processor_backed and not _same_class and any(
+        # dynamically padded one. Ask whether the fields are there. Not only on
+        # the processor repair: the plain swap of one built on a real tokenizer
+        # replaces it too.
+        _padding_class = not _same_class and isinstance(
+            _collator, _PAD_DELEGATING_COLLATORS
+        ) and any(
             hasattr(_collator, _n)
             for _n in ("padding", "max_length", "pad_to_multiple_of")
+        )
+        # TRL's text and vision collators do not pad through `tokenizer.pad`,
+        # but their `pad_to_multiple_of` is the same rounding of the batch width
+        # (what `SFTConfig.pad_to_multiple_of` sets). Only that field: their
+        # other same-named ones, such as the vision collator's truncating
+        # `max_length`, do not mean what DataCollatorForSeq2Seq reads.
+        _trl_rounding = not _same_class and not _padding_class and any(
+            _cls.__module__.startswith("trl.") and _cls.__name__ in (
+                "DataCollatorForLanguageModeling",
+                "DataCollatorForVisionLanguageModeling",
+            )
+            for _cls in type(_collator).__mro__
         )
         # `label_pad_token_id` means the same thing to DataCollatorForSeq2Seq as
         # it does to a DataCollatorForTokenClassification, so a caller who chose
@@ -2351,11 +2608,24 @@ def train_on_responses_only(
                   "label_pad_token_id", "return_tensors") if _same_class else \
                  ("padding", "max_length", "pad_to_multiple_of",
                   "label_pad_token_id", "return_tensors")
+        if _trl_rounding: _names = ("pad_to_multiple_of",)
         _kept = {
             name: getattr(_collator, name)
             for name in _names
-            if (_same_class or _padding_class) and hasattr(_collator, name)
+            if (_same_class or _padding_class or _trl_rounding)
+            and hasattr(_collator, name)
         }
+        # `padding = "max_length"` with no `max_length` makes `tokenizer.pad`
+        # pad the inputs to `model_max_length`, but DataCollatorForSeq2Seq pads
+        # the labels to the longest row, so the two widths differ. Pin the
+        # tokenizer's real maximum; with no real one (the int(1e30) sentinel)
+        # `tokenizer.pad` would not pad at all, so pad dynamically instead.
+        if _kept.get("padding") == "max_length" and _kept.get("max_length") is None:
+            _model_max = getattr(tokenizer, "model_max_length", None)
+            if isinstance(_model_max, int) and 0 < _model_max < int(1e20):
+                _kept["max_length"] = _model_max
+            else:
+                _kept["padding"] = True
         _text_collator = DataCollatorForSeq2Seq(tokenizer = tokenizer, **_kept)
         # Only when a media-capable collator was displaced. Everywhere else the
         # replacement is the whole point and there is nothing to fall back to.
@@ -2566,8 +2836,7 @@ def standardize_data_formats(
     import collections
     import itertools
 
-    # VLMs need list-valued content ([{"type": "text", "text": ...}]); text
-    # models use a plain string.
+    # VLMs need list-valued content parts; text models use a plain string.
     is_vlm = False
     if tokenizer is not None:
         if hasattr(tokenizer, "image_processor") or hasattr(tokenizer, "tokenizer"):
@@ -2595,15 +2864,13 @@ def standardize_data_formats(
         for alias in (aliases_for_system + aliases_for_user + aliases_for_assistant)
     )
 
-    # The cardinality heuristic below ties on small datasets, picks the content column, and
-    # the alias check then rejects the user's own text.
+    # Cardinality ties on small datasets pick content; the alias check then rejects user text.
     alias_keys = [
         key for key in keys
         if set(_normalize_role_alias(value) for value in uniques[key]) <= all_aliases
     ]
 
-    # Both columns alias-only is real: {"role": "user", "content": "assistant"} comes out
-    # swapped with no error anywhere. The key NAMES are the only tiebreak left.
+    # Alias-only in both columns swaps roles silently; key names are the only tiebreak left.
     named_role_keys = [key for key in keys if str(key).strip().lower() in _ROLE_KEY_NAMES]
 
     if len(alias_keys) == 1:
@@ -2633,8 +2900,7 @@ def standardize_data_formats(
         )
     pass
 
-    # Normalization can collapse two aliases the caller meant to keep apart ("Human" for
-    # user, "human" for assistant), silently relabelling every such message. Refuse instead.
+    # Normalizing can merge aliases kept apart (Human, human); refuse, don't silently relabel.
     aliases_mapping = {}
     for group, role in (
         (aliases_for_system, "system"),
@@ -2653,8 +2919,7 @@ def standardize_data_formats(
                 )
             aliases_mapping[key] = role
 
-    # Normalise only on a miss and memoise the spelling this dataset uses, capped so a
-    # pathological dataset cannot grow the dict without limit.
+    # Normalise only on a miss; memo capped at _ALIAS_MEMO_LIMIT so a dataset cannot grow it.
     _ALIAS_MEMO_LIMIT = 64
 
     def _standardize_dataset(examples):
@@ -2688,12 +2953,19 @@ def standardize_data_formats(
     }
 
     if not isinstance(dataset, IterableDataset):
-        # One policy, one place. The copy that used to live here read stdlib
-        # multiprocessing's start method while datasets uses multiprocess, and it
-        # fell back to num_proc = 1 under memory pressure -- which is a Pool(1)
-        # on datasets >= 4.1, the pool this exists to avoid.
-        from .dataset_num_proc import get_dataset_num_proc
-        dataset_map_kwargs['num_proc'] = get_dataset_num_proc(num_proc)
+        # One num_proc policy, in dataset_num_proc: datasets uses multiprocess, and falling back to
+        # num_proc=1 under memory pressure is a Pool(1) on datasets >= 4.1, which this exists to
+        # avoid.
+        from .dataset_num_proc import environment_override, get_dataset_num_proc
+        # Per-row work is tiny, so a pool mostly pickles shards: in-memory defaults stay in process (as Studio's copy does).
+        if (
+            num_proc is None
+            and not getattr(dataset, "cache_files", None)
+            and not environment_override()[0]
+        ):
+            dataset_map_kwargs['num_proc'] = None
+        else:
+            dataset_map_kwargs['num_proc'] = get_dataset_num_proc(num_proc)
         dataset_map_kwargs['desc'] = "Unsloth: Standardizing formats"
 
     return dataset.map(
@@ -2761,10 +3033,30 @@ pass
 
 
 def _batched_columns(dataset):
-    # Batch columns hold the same Python values as one-row reads only with no output format;
-    # an IterableDataset runs lazily in training, so it stays row by row.
+    # Batch columns match row reads only with no format set; IterableDataset stays row by row.
     return isinstance(dataset, Dataset) and getattr(dataset, "format", {}).get("type", None) is None
 pass
+
+
+def _prompt_completion_boundary(prompt_ids, pc_ids):
+    # "Answer: " + "two" tokenizes "Answer:", " two": start where the tokenizations diverge (huggingface/trl#7463).
+    n = min(len(prompt_ids), len(pc_ids))
+    if pc_ids[:n] == prompt_ids[:n]: return n
+    shared = 0
+    while shared < n and prompt_ids[shared] == pc_ids[shared]: shared += 1
+    global _PROMPT_COMPLETION_BOUNDARY_WARNED
+    if not _PROMPT_COMPLETION_BOUNDARY_WARNED:
+        _PROMPT_COMPLETION_BOUNDARY_WARNED = True
+        print(
+            "Unsloth: Warning: the tokenized prompt is not a prefix of the tokenized prompt + completion, "
+            "usually because the prompt ends in a space or newline that merges with the completion's first "
+            "token, or because the chat template renders the prompt alone differently. The completion is "
+            "trained from where they diverge, as in TRL. To avoid it, end the prompt on a token boundary "
+            "and start the completion with the whitespace instead (\"Answer:\" + \" two\")."
+        )
+    return shared
+pass
+_PROMPT_COMPLETION_BOUNDARY_WARNED = False
 
 
 def _check_batch_lengths(batch_rows, *columns):
@@ -2791,7 +3083,84 @@ def _batched_rows(tokenize_row, tokenize_rows):
 pass
 
 
+def _row_tools(example):
+    tools = example.get("tools")
+    return _json.loads(tools) if isinstance(tools, str) else tools
+
+
 # Faster SFTTrainer prepare_dataset
+_MAP_TO_DISK_DIR = None
+# Windows cannot delete memory-mapped files still alive at atexit; the next run sweeps them.
+_SWEEP_STALE_MAP_DIRS = __import__("os").name == "nt"
+
+
+def _sweep_stale_map_dirs(parent):
+    """Remove `unsloth_dataset_<pid>_*` dirs in `parent` whose process has exited."""
+    import os
+    import re
+    import shutil
+
+    try:
+        import psutil
+
+        for name in os.listdir(parent):
+            matched = re.match(r"unsloth_dataset_(\d+)_", name)
+            if matched is None or int(matched.group(1)) == os.getpid():
+                continue
+            if not psutil.pid_exists(int(matched.group(1))):
+                shutil.rmtree(os.path.join(parent, name), ignore_errors = True)
+    except Exception:
+        pass
+
+
+def _map_to_disk_kwargs(dataset):
+    """`cache_file_name` for tokenizing an in-memory `Dataset` (from_dict / from_list / pandas).
+
+    With no cache file to sit next to, `datasets` builds the mapped table in anonymous RAM and
+    keeps it there for the whole run (about 5 bytes per token, more with labels). A file in a
+    per-process temp dir makes it memory-mapped instead. The name is unique, so nothing is ever
+    reused across runs; the dir is removed at exit. UNSLOTH_DATASET_MAP_TO_DISK=0 turns it off,
+    =1 applies it whatever the size; the default (auto) only above
+    UNSLOTH_DATASET_MAP_TO_DISK_MIN_MB (128) of source data and with 4x that free on disk.
+    """
+    global _MAP_TO_DISK_DIR
+    import os
+
+    mode = os.environ.get("UNSLOTH_DATASET_MAP_TO_DISK", "auto").strip().lower()
+    if mode in ("0", "false", "off", "no"):
+        return {}
+    try:
+        if not isinstance(dataset, Dataset) or dataset.cache_files:
+            return {}
+        source_bytes = int(dataset.data.nbytes)
+        if mode not in ("1", "true", "on", "yes"):
+            try:
+                min_mb = float(os.environ.get("UNSLOTH_DATASET_MAP_TO_DISK_MIN_MB", "128"))
+            except ValueError:
+                min_mb = 128.0
+            if source_bytes < min_mb * 2**20:
+                return {}
+        import shutil
+        import tempfile
+        import uuid
+
+        if _MAP_TO_DISK_DIR is None or not os.path.isdir(_MAP_TO_DISK_DIR):
+            parent = os.environ.get("UNSLOTH_DATASET_MAP_TO_DISK_DIR") or tempfile.gettempdir()
+            if shutil.disk_usage(parent).free < 4 * source_bytes:
+                return {}
+            if _SWEEP_STALE_MAP_DIRS:
+                _sweep_stale_map_dirs(parent)
+            _MAP_TO_DISK_DIR = tempfile.mkdtemp(prefix = f"unsloth_dataset_{os.getpid()}_", dir = parent)
+            import atexit
+
+            atexit.register(shutil.rmtree, _MAP_TO_DISK_DIR, ignore_errors = True)
+        elif shutil.disk_usage(_MAP_TO_DISK_DIR).free < 4 * source_bytes:
+            return {}
+        return {"cache_file_name": os.path.join(_MAP_TO_DISK_DIR, f"tokenized_{uuid.uuid4().hex}.arrow")}
+    except Exception:
+        return {}
+
+
 def sft_prepare_dataset(
     self,
     dataset: Union[Dataset, IterableDataset],
@@ -2810,7 +3179,7 @@ def sft_prepare_dataset(
     map_kwargs = {}
     use_desc = isinstance(dataset, Dataset)
     # Imported here: this function's source is copied into the compiled trainer module.
-    from unsloth_zoo.dataset_utils import _batched_columns
+    from unsloth_zoo.dataset_utils import _batched_columns, _iterable_batch_size, _row_tools
     is_vlm = hasattr(processing_class, "tokenizer")
     tokenizer = processing_class
     if is_vlm: tokenizer = processing_class.tokenizer
@@ -2962,9 +3331,35 @@ def sft_prepare_dataset(
                 print("Unsloth: We found double BOS tokens - we shall remove one automatically.")
         pass
 
+        # Plain text gets an EOS (as TRL does), so the model learns where a document ends and packed documents stay
+        # apart. Rows already ending in EOS or any special token (chat-formatted text, notebooks adding EOS_TOKEN)
+        # are left alone.
+        _text_eos = getattr(tokenizer, "eos_token", None)
+        _text_ends = tuple(t for t in (getattr(tokenizer, "all_special_tokens", None) or []) if isinstance(t, str) and t)
+        _text_ends += tuple(
+            str(t) for t in (getattr(tokenizer, "added_tokens_decoder", None) or {}).values()
+            if getattr(t, "special", False) and str(t)
+        )
+        if _text_eos: _text_ends += (_text_eos,)
+        if _text_eos:
+            # A tokenizer that appends EOS itself (add_eos_token = True) needs none from us.
+            try:
+                _probe = tokenizer("a", add_special_tokens = add_special_tokens)["input_ids"]
+                if _probe and _probe[-1] == getattr(tokenizer, "eos_token_id", None):
+                    _text_eos = None
+            except Exception:
+                pass
+
+        def _with_eos(text):
+            if not _text_eos or not isinstance(text, str) or text.rstrip().endswith(_text_ends):
+                return text
+            return text + _text_eos
+
         def _tokenize(example):
+            texts = example[dataset_text_field] if not do_formatting_func else formatting_func(example)
+            texts = [_with_eos(t) for t in texts] if isinstance(texts, (list, tuple)) else _with_eos(texts)
             return tokenizer(
-                example[dataset_text_field] if not do_formatting_func else formatting_func(example),
+                texts,
                 truncation = do_truncation,
                 max_length = max_seq_length,
                 return_token_type_ids = _needs_token_type_ids,
@@ -2983,6 +3378,9 @@ def sft_prepare_dataset(
             )
         else:
             map_kwargs["batch_size"] = _iterable_batch_size(dataset)
+        # Tokenize an in-memory dataset into a temp file, not anonymous RAM; only these maps, not packing.
+        from unsloth_zoo.dataset_utils import _map_to_disk_kwargs
+        _tokenize_map_kwargs = {**map_kwargs, **_map_to_disk_kwargs(dataset)}
 
         if do_messages or do_prompt_completion:
             assistant_only_loss = bool(getattr(args, "assistant_only_loss", False))
@@ -3017,6 +3415,7 @@ def sft_prepare_dataset(
                 used_column_names.append("assistant_masks")
             from unsloth_zoo.dataset_utils import (
                 _chat_template_batches_like_rows, _is_conversation, _batched_rows, _check_batch_lengths,
+                _prompt_completion_boundary,
             )
             _batch_map = _batched_columns(dataset)
             _batch_chat_template = not is_vlm and _chat_template_batches_like_rows(processing_class)
@@ -3033,8 +3432,13 @@ def sft_prepare_dataset(
                     _completion = _completion + _eos_token
                 return _completion
 
+            # max_length None is no limit; truncation_mode picks the kept side, as TRL and messages rows below do.
+            pc_has_limit = isinstance(max_seq_length, int)
+            pc_cut = slice(-max_seq_length, None) if pc_has_limit and max_seq_length > 0 and \
+                getattr(args, "truncation_mode", "keep_start") == "keep_end" else slice(None, max_seq_length)
+
             def _pc_result(prompt_ids, pc_ids, pc_masks, labels):
-                n_prompt = min(len(prompt_ids), len(pc_ids))
+                n_prompt = _prompt_completion_boundary(prompt_ids, pc_ids)
                 completion_mask = [0] * n_prompt + [1] * (len(pc_ids) - n_prompt)
                 result = {"input_ids": pc_ids, "completion_mask": completion_mask}
                 if assistant_only_loss:
@@ -3042,8 +3446,10 @@ def sft_prepare_dataset(
                         result["assistant_masks"] = [int(x != -100) for x in labels]
                     else:
                         result["assistant_masks"] = list(pc_masks)
-                if do_truncation and max_seq_length > 0:
-                    result = {k: v[:max_seq_length] for k, v in result.items()}
+                # unsloth's sft_trainer_prepare_dataset requires this exact guard line: keep it verbatim.
+                if pc_has_limit:
+                    if do_truncation and max_seq_length > 0:
+                        result = {k: v[pc_cut] for k, v in result.items()}
                 if _needs_token_type_ids:
                     result["token_type_ids"] = [0] * len(result["input_ids"])
                 return result
@@ -3054,10 +3460,11 @@ def sft_prepare_dataset(
                     template_kwargs = dict(example.get("chat_template_kwargs") or {})
                     if training_chat_template is not None:
                         template_kwargs["chat_template"] = training_chat_template
+                    tools = _row_tools(example)
                     prompt_ids = processing_class.apply_chat_template(
                         example["prompt"], tokenize=True,
                         add_generation_prompt=True, return_dict=False,
-                        tools=example.get("tools"),
+                        tools=tools,
                         **template_kwargs,
                     )
                     if prompt_ids and isinstance(prompt_ids[0], list):
@@ -3066,7 +3473,7 @@ def sft_prepare_dataset(
                         example["prompt"] + example["completion"],
                         return_dict=True, tokenize=True,
                         return_assistant_tokens_mask=assistant_only_loss and not marker_masks,
-                        tools=example.get("tools"),
+                        tools=tools,
                         **template_kwargs,
                     )
                     if isinstance(pc_processed.get("input_ids", [None])[0], list):
@@ -3136,14 +3543,14 @@ def sft_prepare_dataset(
                 return results
 
             if use_desc:
-                map_kwargs["desc"] = 'Unsloth: Tokenizing ["prompt"+"completion"]'
+                _tokenize_map_kwargs["desc"] = 'Unsloth: Tokenizing ["prompt"+"completion"]'
             import warnings as _w
             with _w.catch_warnings():
                 _w.filterwarnings("ignore", message=".*couldn't be hashed properly.*")
                 dataset = dataset.map(
                     _batched_rows(_tokenize_pc, _tokenize_pc_rows) if _batch_map else _tokenize_pc,
                     batched=_batch_map,
-                    remove_columns=source_column_names, **map_kwargs,
+                    remove_columns=source_column_names, **_tokenize_map_kwargs,
                 )
             if assistant_only_loss:
                 # Prompt-history assistant turns are no target while completion_mask applies.
@@ -3209,10 +3616,7 @@ def sft_prepare_dataset(
                 if training_chat_template is not None:
                     template_kwargs["chat_template"] = training_chat_template
                 messages = _clean_messages(example)
-                tools = example.get("tools")
-                if isinstance(tools, str):
-                    import json as _json
-                    tools = _json.loads(tools)
+                tools = _row_tools(example)
                 processed = processing_class.apply_chat_template(
                     messages, tools = tools,
                     tokenize = True, return_dict = True,
@@ -3263,14 +3667,14 @@ def sft_prepare_dataset(
                         results[i] = _tokenize_messages(row)
                 return results
 
-            if use_desc: map_kwargs["desc"] = 'Unsloth: Tokenizing ["messages"]'
+            if use_desc: _tokenize_map_kwargs["desc"] = 'Unsloth: Tokenizing ["messages"]'
             import warnings as _w
             with _w.catch_warnings():
                 _w.filterwarnings("ignore", message = ".*couldn't be hashed properly.*")
                 dataset = dataset.map(
                     _batched_rows(_tokenize_messages, _tokenize_messages_rows) if _batch_map else _tokenize_messages,
                     batched=_batch_map,
-                    remove_columns=source_column_names, **map_kwargs,
+                    remove_columns=source_column_names, **_tokenize_map_kwargs,
                 )
             if assistant_only_loss:
                 # Truncation can drop every assistant token; such a row has no target.
@@ -3282,11 +3686,11 @@ def sft_prepare_dataset(
                 else:
                     dataset = dataset.filter(lambda row: any(row["assistant_masks"]))
         else:
-            if use_desc: map_kwargs["desc"] = f'Unsloth: Tokenizing ["{dataset_text_field}"]'
+            if use_desc: _tokenize_map_kwargs["desc"] = f'Unsloth: Tokenizing ["{dataset_text_field}"]'
             import warnings as _w
             with _w.catch_warnings():
                 _w.filterwarnings("ignore", message=".*couldn't be hashed properly.*")
-                dataset = dataset.map(_tokenize, batched = True, remove_columns = source_column_names, **map_kwargs)
+                dataset = dataset.map(_tokenize, batched = True, remove_columns = source_column_names, **_tokenize_map_kwargs)
 
         # VLMs need .pad; switch the data collator
         # transformers' collator rebuilds labels from input_ids, dropping assistant masks: keep TRL's for messages.
@@ -3309,12 +3713,18 @@ def sft_prepare_dataset(
         if not completion_only_loss and "completion_mask" in mask_columns:
             mask_columns.remove("completion_mask")
         if mask_columns:
+            def _labels_row(input_ids, masks):
+                # Unrolled for one or two masks: `all(m)` built a list per token. Same truthiness as all().
+                if len(masks) == 1:
+                    return [t if m else -100 for t, m in zip(input_ids, masks[0])]
+                if len(masks) == 2:
+                    return [t if a and b else -100 for t, a, b in zip(input_ids, masks[0], masks[1])]
+                return [t if all(m) else -100 for t, *m in zip(input_ids, *masks)]
             def _build_labels(example):
-                masks = [example[x] for x in mask_columns]
-                return {"labels": [t if all(m) else -100 for t, *m in zip(example["input_ids"], *masks)]}
+                return {"labels": _labels_row(example["input_ids"], [example[x] for x in mask_columns])}
             def _build_labels_batched(batch):
                 return {"labels": [
-                    [t if all(m) else -100 for t, *m in zip(input_ids, *masks)]
+                    _labels_row(input_ids, masks)
                     for input_ids, *masks in zip(batch["input_ids"], *(batch[x] for x in mask_columns))
                 ]}
             label_kwargs = {}

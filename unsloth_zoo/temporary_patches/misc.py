@@ -44,6 +44,8 @@ from .utils import (
     HybridCache,
     Unpack,
     _get_unique_storage_name,
+    cache_kwarg_name,
+    output_cache,
 )
 from textwrap import dedent
 import re
@@ -202,6 +204,14 @@ pass
 TEMPORARY_PATCHES.append(patch_merge_quantization_configs)
 
 
+def _cache_as_past_key_values(kwargs):
+    if "cache" in kwargs:
+        cache = kwargs.pop("cache")
+        if cache is not None or kwargs.get("past_key_values") is None:
+            kwargs["past_key_values"] = cache
+    return kwargs
+
+
 def patch_CsmDepthDecoderForCausalLM_forward():
     try:
         import transformers.models.csm.modeling_csm
@@ -211,6 +221,7 @@ def patch_CsmDepthDecoderForCausalLM_forward():
         return raise_error("CsmDepthDecoderForCausalLM.forward", e)
 
     target_cls = transformers.models.csm.modeling_csm.CsmDepthDecoderForCausalLM
+    _model_cache_kwarg = cache_kwarg_name(transformers.models.csm.modeling_csm.CsmDepthDecoderModel.forward)
 
     def forward(
         self,
@@ -266,7 +277,7 @@ def patch_CsmDepthDecoderForCausalLM_forward():
             backbone_last_hidden_state = backbone_last_hidden_state,
             attention_mask = attention_mask,
             position_ids = position_ids,
-            past_key_values = past_key_values,
+            **{_model_cache_kwarg: past_key_values},
             inputs_embeds = inputs_embeds,
             use_cache = use_cache,
             # Moved outputs to kwargs since transformers 4.54.0 deletes them
@@ -302,7 +313,7 @@ def patch_CsmDepthDecoderForCausalLM_forward():
         return process_return(CausalLMOutputWithPast, {
             "loss" : loss,
             "logits" : logits,
-            "past_key_values" : outputs.past_key_values,
+            "past_key_values" : output_cache(outputs),
             "hidden_states" : outputs.hidden_states,
             "attentions" : outputs.attentions,
         })
@@ -315,11 +326,102 @@ def patch_CsmDepthDecoderForCausalLM_forward():
     _original_forward_signature = inspect.signature(target_cls.forward)
     _full_forward = forward
     def forward(self, *args, **kwargs):
-        return _full_forward(self, *args, **kwargs)
+        return _full_forward(self, *args, **_cache_as_past_key_values(kwargs))
     forward.__signature__ = _original_forward_signature
     patch_function(target_cls, "forward", forward, match_level="relaxed")
 pass
 TEMPORARY_PATCHES.append(patch_CsmDepthDecoderForCausalLM_forward)
+
+
+def patch_CsmDepthDecoderModel_forward():
+    # transformers 5.x syncs to host (arange(past_seen_tokens), position_ids[0] == 0), blocking CUDA graph replay
+    # of the depth steps. Compute the same positions on device.
+    try:
+        import transformers.models.csm.modeling_csm as modeling_csm
+        from transformers.utils.generic import merge_with_config_defaults
+        from transformers.utils.output_capturing import capture_outputs
+    except Exception as e:
+        return raise_error("CsmDepthDecoderModel.forward", e)
+    target_cls = modeling_csm.CsmDepthDecoderModel
+    if "cache_position" in inspect.signature(target_cls.forward).parameters:
+        return  # transformers 4.x: positions come from generate's cache_position
+    if getattr(target_cls.forward, "_unsloth_device_positions", False):
+        return
+    _layer_cache_kwarg = cache_kwarg_name(modeling_csm.CsmDecoderLayer.forward)
+    import transformers.masking_utils as _masking_utils
+    _mask_cache_kwarg = cache_kwarg_name(getattr(
+        _masking_utils, "_unsloth_original_create_causal_mask", _masking_utils.create_causal_mask,
+    ))
+    _output_cache_field = (
+        "cache" if "cache" in getattr(modeling_csm.BaseModelOutputWithPast, "__dataclass_fields__", {})
+        else "past_key_values"
+    )
+
+    def forward(
+        self,
+        input_ids = None,
+        backbone_last_hidden_state = None,
+        attention_mask = None,
+        position_ids = None,
+        past_key_values = None,
+        inputs_embeds = None,
+        use_cache = None,
+        **kwargs,
+    ):
+        if (input_ids is None) ^ (inputs_embeds is not None):
+            raise ValueError("You must specify exactly one of input_ids or inputs_embeds.")
+        cache = kwargs.pop("cache", None)
+        if past_key_values is None:
+            past_key_values = cache
+        if use_cache and past_key_values is None:
+            past_key_values = modeling_csm.DynamicCache(config = self.config)
+        past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
+        inputs_seq_length = inputs_embeds.shape[1] if inputs_embeds is not None else input_ids.shape[1]
+        device = inputs_embeds.device if inputs_embeds is not None else input_ids.device
+        # Custom position_ids ignored, as upstream.
+        position_ids = torch.arange(inputs_seq_length, device = device) + past_seen_tokens
+
+        if inputs_embeds is None:
+            codebook_idxs = torch.clamp(position_ids - 1, min = 0)
+            offset = codebook_idxs * self.vocab_size
+            inputs_embeds = self.embed_tokens(input_ids + offset)
+            if backbone_last_hidden_state is not None:
+                inputs_embeds[:, 0] = backbone_last_hidden_state
+
+        inputs_embeds = self.inputs_embeds_projector(inputs_embeds)
+        causal_mask = modeling_csm.create_causal_mask(
+            config = self.config,
+            inputs_embeds = inputs_embeds,
+            attention_mask = attention_mask,
+            position_ids = position_ids,
+            **{_mask_cache_kwarg: past_key_values},
+        )
+        hidden_states = inputs_embeds
+        position_ids = position_ids.unsqueeze(0)
+        position_embeddings = self.rotary_emb(hidden_states, position_ids = position_ids)
+        for decoder_layer in self.layers[: self.config.num_hidden_layers]:
+            hidden_states = decoder_layer(
+                hidden_states,
+                attention_mask = causal_mask,
+                position_ids = position_ids,
+                **{_layer_cache_kwarg: past_key_values},
+                use_cache = use_cache,
+                position_embeddings = position_embeddings,
+                **kwargs,
+            )
+        hidden_states = self.norm(hidden_states)
+        return modeling_csm.BaseModelOutputWithPast(
+            last_hidden_state = hidden_states,
+            **{_output_cache_field: past_key_values if use_cache else None},
+        )
+    pass
+
+    forward.__signature__ = inspect.signature(target_cls.forward)
+    forward = merge_with_config_defaults(capture_outputs(forward))
+    forward._unsloth_device_positions = True
+    patch_function(target_cls, "forward", forward, match_level = "relaxed")
+pass
+TEMPORARY_PATCHES.append(patch_CsmDepthDecoderModel_forward)
 
 
 def patch_CsmForConditionalGeneration_forward():
@@ -331,6 +433,7 @@ def patch_CsmForConditionalGeneration_forward():
         return raise_error("CsmForConditionalGeneration.forward", e)
 
     target_cls = transformers.models.csm.modeling_csm.CsmForConditionalGeneration
+    _backbone_cache_kwarg = cache_kwarg_name(transformers.models.csm.modeling_csm.CsmBackboneModel.forward)
 
     def forward(
         self,
@@ -350,6 +453,7 @@ def patch_CsmForConditionalGeneration_forward():
         **kwargs: KWARGS_TYPE,
     ) -> Union[Tuple, CsmOutputWithPast]:
         kwargs = process_output_options(self, locals(), kwargs)
+        depth_num_items_in_batch = kwargs.pop("_unsloth_csm_depth_num_items_in_batch", None)
 
         if input_ids is not None and input_ids.ndim == 2:
             merged_inputs = self._merge_input_ids_with_input_values(
@@ -363,7 +467,7 @@ def patch_CsmForConditionalGeneration_forward():
             input_ids = input_ids,
             attention_mask = attention_mask,
             position_ids = position_ids,
-            past_key_values = past_key_values,
+            **{_backbone_cache_kwarg: past_key_values},
             inputs_embeds = inputs_embeds,
             use_cache = use_cache,
             # Moved outputs to kwargs since transformers 4.54.0 deletes them
@@ -412,9 +516,11 @@ def patch_CsmForConditionalGeneration_forward():
                 depth_decoder_labels = labels[train_mask]
 
                 depth_decoder_kwargs = kwargs.copy()
-                # Backbone num_items counts codebook 0; depth covers the other 31.
-                if 'num_items_in_batch' in depth_decoder_kwargs:
-                    depth_decoder_kwargs['num_items_in_batch'] = depth_decoder_kwargs['num_items_in_batch'] * 31
+                # Trainer counts depth targets per GA window (loss_utils); direct callers assume every frame.
+                if depth_num_items_in_batch is not None:
+                    depth_decoder_kwargs["num_items_in_batch"] = depth_num_items_in_batch
+                elif "num_items_in_batch" in depth_decoder_kwargs:
+                    depth_decoder_kwargs["num_items_in_batch"] = depth_decoder_kwargs["num_items_in_batch"] * (self.config.num_codebooks - 1)
 
                 depth_decoder_kwargs.pop('return_dict', None)
                 # Move output_attentions/output_hidden_states (transformers 4.54 deletes them)
@@ -438,13 +544,11 @@ def patch_CsmForConditionalGeneration_forward():
             "backbone_loss" : backbone_loss,
             "depth_decoder_loss" : depth_decoder_loss,
             "logits" : backbone_logits,
-            "past_key_values" : backbone_outputs.past_key_values,
+            "past_key_values" : output_cache(backbone_outputs),
             "hidden_states" : backbone_outputs.hidden_states,
             "attentions" : backbone_outputs.attentions,
             "depth_decoder_logits" : depth_decoder_outputs.logits if depth_decoder_outputs is not None else None,
-            "depth_decoder_past_key_values" : depth_decoder_outputs.past_key_values
-            if depth_decoder_outputs is not None
-            else None,
+            "depth_decoder_past_key_values" : output_cache(depth_decoder_outputs),
             "depth_decoder_hidden_states" : depth_decoder_outputs.hidden_states
             if depth_decoder_outputs is not None
             else None,
@@ -457,7 +561,7 @@ def patch_CsmForConditionalGeneration_forward():
     _original_forward_signature = inspect.signature(target_cls.forward)
     _full_forward = forward
     def forward(self, *args, **kwargs):
-        return _full_forward(self, *args, **kwargs)
+        return _full_forward(self, *args, **_cache_as_past_key_values(kwargs))
     forward.__signature__ = _original_forward_signature
     patch_function(target_cls, "forward", forward, match_level="relaxed")
 pass
@@ -610,7 +714,7 @@ _SKIP_RIGHT_PADDING_MASK_ENV = "UNSLOTH_SKIP_RIGHT_PADDING_MASK"
 # Any other non-None argument (or/and_mask_function, encoder_hidden_states, ...) keeps the mask.
 _PLAIN_CAUSAL_MASK_ARGUMENTS = frozenset((
     "config", "inputs_embeds", "input_embeds", "attention_mask", "cache_position",
-    "past_key_values", "position_ids", "layer_idx", "allow_is_causal_skip",
+    "past_key_values", "cache", "position_ids", "layer_idx", "allow_is_causal_skip",
 ))
 
 
@@ -722,8 +826,7 @@ _EFFICIENT_SDPA_ACCEPTS_CACHE = {}
 
 
 def _efficient_sdpa_accepts_mha(device, dtype, num_heads, head_dim, dropout, requires_grad):
-    # Equal head counts need no enable_gqa, so mem-efficient SDPA also runs a maskless causal call; transformers < 5
-    # still passes enable_gqa = True, so both forms must be accepted.
+    # Accept both: transformers < 5 passes enable_gqa = True; equal head counts omit it.
     key = (str(device), dtype, num_heads, head_dim, dropout, requires_grad)
     accepts = _EFFICIENT_SDPA_ACCEPTS_CACHE.get(key, None)
     if accepts is not None:
@@ -743,8 +846,7 @@ def _efficient_sdpa_accepts_mha(device, dtype, num_heads, head_dim, dropout, req
 
 
 def _flash_sdpa_takes_causal(config, embeds):
-    """Without a mask transformers asks SDPA for enable_gqa, which only the flash kernel takes; other kernels fall to
-    math with [bsz, heads, q, q] scores (fp32 Qwen3-0.6B, 8192 x 2: 2.8 -> 33 GB)."""
+    """No mask: SDPA gets enable_gqa, only flash takes it; others fall to math (q x q scores)."""
     if embeds.dtype not in (torch.float16, torch.bfloat16) or not embeds.is_cuda:
         return False
     if torch.version.hip is not None or not torch.backends.cuda.flash_sdp_enabled():
@@ -811,9 +913,8 @@ def _module_spans_devices(module):
 
 
 def _calling_model_spans_devices(max_depth = 8):
-    """True when the module whose forward builds this mask spans several devices: a device_map split can put later
-    layers on a GPU or shape flash cannot take, where maskless SDPA falls to math; cached per module, False if no
-    caller is found."""
+    """True when the calling module spans several devices: later layers may land where flash cannot
+    run, so maskless SDPA falls to math; cached per module, False if no caller."""
     frame = sys._getframe(1)
     for _ in range(max_depth):
         frame = frame.f_back
@@ -836,6 +937,26 @@ def _calling_model_spans_devices(max_depth = 8):
     return spans
 
 
+def _mask_built_for_plain_model(max_depth = 8):
+    """A plain transformers model (unmarked) builds this mask: give it transformers' own mask."""
+    from unsloth_zoo.model_marker import is_unsloth_model, model_marker_required
+    if not model_marker_required() or _is_tracing_masks():
+        return False
+    try:
+        from transformers import PreTrainedModel
+    except Exception:
+        return False
+    frame = sys._getframe(1)
+    for _ in range(max_depth):
+        frame = frame.f_back
+        if frame is None:
+            return False
+        module = frame.f_locals.get("self", None)
+        if isinstance(module, nn.Module):
+            return isinstance(module, PreTrainedModel) and not is_unsloth_model(module)
+    return False
+
+
 def _maskless_causal_arguments(signature, args, kwargs):
     """Arguments for an eager create_causal_mask call that may return None, else None.
 
@@ -848,6 +969,11 @@ def _maskless_causal_arguments(signature, args, kwargs):
         return None
     if os.environ.get(_SKIP_CAUSAL_MASK_ENV, "1") == "0":
         return None
+    parameters = signature.parameters
+    if "past_key_values" in kwargs and "cache" in parameters:
+        # 5.24 factories: `cache` required, past_key_values a keyword-only deprecated alias.
+        kwargs = dict(kwargs)
+        kwargs.setdefault("cache", kwargs.pop("past_key_values"))
     try:
         bound = signature.bind(*args, **kwargs)
     except TypeError:
@@ -876,7 +1002,7 @@ def _maskless_causal_arguments(signature, args, kwargs):
         return None
     if getattr(config, "is_causal", True) is not True:
         return None
-    if arguments.get("past_key_values", None) is not None:
+    if arguments.get("past_key_values", None) is not None or arguments.get("cache", None) is not None:
         return None
     embeds = arguments.get("inputs_embeds", arguments.get("input_embeds", None))
     if not isinstance(embeds, torch.Tensor) or embeds.ndim != 3:
@@ -1051,6 +1177,8 @@ def patch_transformers_masks():
                         kwargs[embeds_name] = kwargs.pop(other)
             for name in drop:
                 kwargs.pop(name, None)
+            if _mask_built_for_plain_model():
+                return original(*args, **kwargs)
             input_embeds = kwargs.get("inputs_embeds", kwargs.get("input_embeds", None))
             if (
                 prepared_mask_shortcut
@@ -1182,6 +1310,145 @@ def patch_transformers_masks():
     masking_utils.__unsloth_mask_patch__ = True
 pass
 TEMPORARY_PATCHES.append(patch_transformers_masks)
+
+
+def patch_flex_mask_keeps_padding_mask_mod():
+    # flex_attention_mask drops the padding mask_mod for an unpadded batch and leaves its length
+    # static; dynamo guards on the BlockMask closures, so compiled blocks recompiled mid-run
+    # (tiny Gemma-3 vision). Training always adds it, length dynamic (same BlockMask values).
+    try:
+        from transformers import masking_utils
+        from unsloth_zoo.utils import Version
+    except Exception:
+        return
+    # torch < 2.6 builds block masks past kv_length: it needs transformers' own block-size padding.
+    if Version(torch.__version__) < Version("2.6.0"):
+        return
+    original = getattr(masking_utils, "flex_attention_mask", None)
+    if original is None or getattr(original, "_unsloth_keeps_padding", False):
+        return
+    needed = ("and_masks", "padding_mask_function", "prepare_padding_mask")
+    if not all(hasattr(masking_utils, name) for name in needed):
+        return
+    try:
+        signature = inspect.signature(original)
+    except Exception:
+        return
+    # transformers 5.x mask API (q_length); 4.x is untested here.
+    if not {"attention_mask", "mask_function", "kv_length", "q_length"} <= signature.parameters.keys():
+        return
+
+    from unsloth_zoo import rocm_flex_static
+    rocm_static = rocm_flex_static.rocm_flex_static_enabled()
+
+    @functools.wraps(original)
+    def flex_attention_mask(*args, **kwargs):
+        try:
+            bound = signature.bind(*args, **kwargs)
+        except TypeError:
+            return original(*args, **kwargs)
+        bound.apply_defaults()
+        arguments = bound.arguments
+        mask = arguments["attention_mask"]
+        if (
+            isinstance(mask, torch.Tensor)
+            and mask.dim() == 2
+            and torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            padding = masking_utils.prepare_padding_mask(
+                mask, arguments["kv_length"], arguments.get("kv_offset", 0)
+            )
+            # ROCm: a symbolic padding width would reach the static flex graph (see the patch below).
+            if not (rocm_static and rocm_flex_static._affected_device(padding.device)):
+                torch._dynamo.maybe_mark_dynamic(padding, 1)
+            arguments["mask_function"] = masking_utils.and_masks(
+                arguments["mask_function"], masking_utils.padding_mask_function(padding)
+            )
+            arguments["attention_mask"] = None
+        return original(*bound.args, **bound.kwargs)
+
+    flex_attention_mask._unsloth_keeps_padding = True
+    masking_utils.flex_attention_mask = flex_attention_mask
+    interface = getattr(masking_utils, "ALL_MASK_ATTENTION_FUNCTIONS", None)
+    if interface is not None:
+        try:
+            interface.register("flex_attention", flex_attention_mask)
+        except Exception:
+            pass
+pass
+TEMPORARY_PATCHES.append(patch_flex_mask_keeps_padding_mask_mod)
+
+
+def patch_flex_attention_static_shapes_on_rocm():
+    # ROCm: transformers compiles flex_attention once with automatic dynamic shapes, so the first call at a new
+    # sequence length recompiles it with a symbolic length. On gfx1151 (torch 2.11, ROCm 7.13 / 7.14) that kernel
+    # returns inf / NaN gradients (tiny Gemma-3 trained at 24 tokens after a 32 token step), while a static compile
+    # per length and eager flex are both correct. Calls whose backward will run on a ROCm GPU get a static compile;
+    # inside an enclosing graph their Q / K / V sequence lengths are specialized (the batch stays symbolic). No-grad
+    # calls (decode) keep transformers' compile. The module globals that compile_friendly_flex_attention resolves per
+    # call are patched (the class's __call__ and flex_attention), so a helper imported before this patch (Doge) is
+    # covered, and the helper itself, with its compiler boundary and any saved-attention wrapper, stays in place.
+    from unsloth_zoo.rocm_flex_static import (
+        rocm_flex_static_enabled, needs_static_flex, specialize_flex_shapes, compile_static_flex,
+        _without_dynamic_marks, _note_static_call, _check_comptime,
+    )
+    if not rocm_flex_static_enabled():
+        return
+    try:
+        import transformers.integrations.flex_attention as flex_module
+    except Exception:
+        return
+    raw_flex = getattr(flex_module, "flex_attention", None)
+    wrapped = getattr(flex_module, "WrappedFlexAttention", None)
+    helper = getattr(flex_module, "compile_friendly_flex_attention", None)
+    if raw_flex is None or wrapped is None or helper is None:
+        return
+    if getattr(raw_flex, "_unsloth_rocm_static", False):
+        return
+    try:
+        parameters = list(inspect.signature(helper).parameters)
+        stock_call = wrapped.__call__
+    except Exception:
+        return
+    if parameters[:4] != ["query", "key", "value", "training"]:
+        return
+
+    def rocm_static_flex_attention(query, key, value, **kwargs):
+        # Its own code object: static graphs do not use up the recompile budget of transformers' compile.
+        return raw_flex(query, key, value, **kwargs)
+    static = {}
+
+    @functools.wraps(stock_call)
+    def __call__(self):
+        stock = stock_call(self)
+        training = bool(getattr(self, "training", False))
+
+        def flex_attention_call(query, key, value, **kwargs):
+            if needs_static_flex(query, key, value):
+                function = static.get(training)
+                if function is None:
+                    function = static[training] = compile_static_flex(rocm_static_flex_attention, training)
+                query, key, value = map(_without_dynamic_marks, (query, key, value))
+                _note_static_call()
+                return function(query, key, value, **kwargs)
+            return stock(query, key, value, **kwargs)
+        return flex_attention_call
+
+    @functools.wraps(raw_flex)
+    def flex_attention(query, key, value, *args, **kwargs):
+        # compile_friendly_flex_attention calls this directly inside a graph.
+        if torch.compiler.is_compiling() and needs_static_flex(query, key, value):
+            specialize_flex_shapes(query, key, value)
+        return raw_flex(query, key, value, *args, **kwargs)
+
+    _check_comptime()
+    flex_attention._unsloth_rocm_static = True
+    __call__._unsloth_rocm_static = True
+    wrapped.__call__ = __call__
+    flex_module.flex_attention = flex_attention
+pass
+TEMPORARY_PATCHES.append(patch_flex_attention_static_shapes_on_rocm)
 
 
 def patch_sdpa_bool_causal_mask():
@@ -1384,6 +1651,7 @@ def patch_CsmForConditionalGeneration_merge():
             # =======================================
             # TODO: @eustlb, this should be batched !!!
             # but requires making sure batched inference of the codec model works as intended
+            frame_size = getattr(getattr(self.codec_model, "config", None), "frame_size", None)
             with torch.no_grad():
                 audio_tokens_list = []
                 for batch_input_values, batch_input_values_cutoffs in zip(input_values, input_values_cutoffs):
@@ -1392,6 +1660,9 @@ def patch_CsmForConditionalGeneration_merge():
                         start_idx = batch_input_values_cutoffs[i]
                         end_idx = batch_input_values_cutoffs[i + 1]
                         audio_batch = batch_input_values[..., start_idx:end_idx]
+                        # Whole frames like kyutai's encoder (CSM's labels); HF Mimi pads per conv and moves the last frame (#19438).
+                        if frame_size:
+                            audio_batch = torch.nn.functional.pad(audio_batch, (0, -audio_batch.shape[-1] % frame_size))
                         codec_outputs = self.codec_model.encode(audio_batch.unsqueeze(0))
                         codebook_ids = codec_outputs.audio_codes.transpose(1, -1)
                         audio_tokens_list.append(codebook_ids[0])
@@ -1672,11 +1943,24 @@ def _bind_mamba_ssm_to_torch_reference():
     if _original is None:
         return  # transformers < 5.15: gated by is_fast_path_available instead
 
+    def _refuse_packed_calls(torch_function, func_name):
+        # The reference cannot keep packed sequences apart (seq_idx is ignored): refuse them, as transformers 5.22+ does.
+        @functools.wraps(torch_function)
+        def reference(*args, **kwargs):
+            if kwargs.get("cu_seqlens") is not None or kwargs.get("seq_idx") is not None:
+                raise ValueError(
+                    f"Unsloth: `{func_name}` runs its PyTorch reference here (mamba_ssm's kernels cannot run "
+                    f"on this GPU), which can't keep packed sequences apart. Turn off packing / padding-free."
+                )
+            return torch_function(*args, **kwargs)
+        return reference
+
     if not _hub_func_factory_patched(_original, "_unsloth_mamba_ssm_torch"):
         def use_kernel_func_from_hub_with_fallback(func_name, package, internal_path = None):
             if package != "mamba_ssm":
                 return _original(func_name, package, internal_path)
             def decorator(torch_function):
+                torch_function = _refuse_packed_calls(torch_function, func_name)
                 try:
                     return _hk.use_kernel_forward_from_hub(func_name)(torch_function)
                 except Exception:
@@ -1712,7 +1996,7 @@ def _bind_mamba_ssm_to_torch_reference():
                     _reference = _reference.__wrapped__
                 if _reference is _fn or str(getattr(_reference, "__module__", "")).startswith("mamba_ssm"):
                     continue
-                setattr(_module, _name, _reference)
+                setattr(_module, _name, _refuse_packed_calls(_reference, _name))
             except Exception:
                 pass
 pass
@@ -2240,7 +2524,11 @@ def _gradient_checkpointing_donor(model):
         GradientCheckpointingLayer = None
     from transformers import PreTrainedModel
     # Only the unset PreTrainedModel default: an explicit False (JetMoe, Blip-2) must keep raising.
-    owner = next((k for k in type(model).__mro__ if "supports_gradient_checkpointing" in vars(k)), None)
+    # transformers#49249 declares supports_activation_checkpointing and copies the old name onto every subclass.
+    flag = "supports_activation_checkpointing"
+    if flag not in vars(PreTrainedModel):
+        flag = "supports_gradient_checkpointing"
+    owner = next((k for k in type(model).__mro__ if flag in vars(k)), None)
     if owner is not PreTrainedModel:
         return None
     for name, module in model.named_modules():
@@ -2279,6 +2567,8 @@ def patch_gradient_checkpointing_enable_inherit():
             if donor is not None:
                 # Instance only: the class and its other instances keep False.
                 self.supports_gradient_checkpointing = True
+                # transformers#49249's disable path reads only the new name.
+                self.supports_activation_checkpointing = True
                 logger.info(
                     f"Unsloth: {type(self).__name__} inherits gradient checkpointing support from {donor}."
                 )
@@ -2557,7 +2847,6 @@ pass
 TEMPORARY_PATCHES.append(fix_mamba_ssm_float32)
 
 
-# Mllama Patches
 
 def patch_MllamaVisionEncoderLayer():
     try:
@@ -2597,9 +2886,13 @@ def patch_MllamaVisionEncoderLayer():
 
         def forward(
             self,
-            hidden_state: torch.Tensor,
+            hidden_state: Optional[torch.Tensor] = None,
             attention_mask: Optional[torch.Tensor] = None,
+            hidden_states: Optional[torch.Tensor] = None,
         ):
+            # transformers renamed the argument (MllamaVisionEncoder calls `hidden_states=` since 5.x, `hidden_state=` before).
+            if hidden_state is None:
+                hidden_state = hidden_states
             # Self Attention
             residual = hidden_state
             hidden_state = self.input_layernorm(hidden_state)
@@ -2641,6 +2934,18 @@ def patch_GradientCheckpointingLayer_keyword_inputs():
         return raise_error("transformers.modeling_layers.GradientCheckpointingLayer", e)
     original = GradientCheckpointingLayer.__call__
     if getattr(original, "_unsloth_keyword_inputs", False): return
+    # transformers 5.23+ checkpoints inside `forward` (wrapped per subclass in __init_subclass__), so a layer called
+    # inside the checkpoint below would checkpoint itself a second time: turn its own off for that inner call.
+    checkpoints_in_forward = "__init_subclass__" in GradientCheckpointingLayer.__dict__
+
+    def _call_without_inner_checkpoint(self, *args, **kwargs):
+        previous = self.gradient_checkpointing
+        self.gradient_checkpointing = False
+        try:
+            return nn.Module.__call__(self, *args, **kwargs)
+        finally:
+            self.gradient_checkpointing = previous
+    pass
 
     def __call__(self, *args, **kwargs):
         if not (self.gradient_checkpointing and self.training):
@@ -2655,7 +2960,7 @@ def patch_GradientCheckpointingLayer_keyword_inputs():
             message += " `use_cache=False`,"
             changed = True
         if not getattr(self, "_can_checkpoint_with_cache", False):
-            for name in ("past_key_values", "layer_past"):
+            for name in ("past_key_values", "cache", "layer_past"):
                 if kwargs.get(name) is not None:
                     kwargs[name] = None
                     message += f" `{name}=None`,"
@@ -2663,7 +2968,8 @@ def patch_GradientCheckpointingLayer_keyword_inputs():
         if changed:
             modeling_layers_logger.warning_once(message.rstrip(",") + ".")
         constants = {k: v for k, v in kwargs.items() if k not in keys}
-        function = _KeywordArgumentCall(partial(nn.Module.__call__, self), keys, constants)
+        inner = _call_without_inner_checkpoint if checkpoints_in_forward else nn.Module.__call__
+        function = _KeywordArgumentCall(partial(inner, self), keys, constants)
         return self._gradient_checkpointing_func(function, *args, *(kwargs[k] for k in keys))
     pass
     __call__._unsloth_keyword_inputs = True
@@ -3211,9 +3517,7 @@ _SFT_SHIELDED_INPUT_TYPES = {}
 
 
 def _sft_shielded_inputs(inputs, contents):
-    """Copy of contents without the liger-only forward kwargs, built as the caller's own mapping type (a BatchEncoding
-    stays one) and cached per type; compute_loss injects on the mapping the caller passed in, the only interception
-    point."""
+    """Liger-only kwargs dropped in the same mapping type, as compute_loss injects only there."""
     if not isinstance(inputs, Mapping):
         return contents
     cls = type(inputs)

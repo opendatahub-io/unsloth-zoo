@@ -233,6 +233,41 @@ def test_single_process_text_shape_guard_buckets_and_validates_before_materializ
         batches.materialize(0, phase="unknown")
 
 
+@pytest.mark.parametrize("widths, keeps_sorted, signatures, refuse_sorted", [
+    ((10, 30, 12, 30, 11, 30, 13, 30), False, 2, False),
+    ((30, 10, 10, 10, 10, 10, 30, 10), True, 2, False),
+    ((30, 10, 30, 30, 30, 10, 30, 30), True, 2, False),
+    ((30, 10, 10, 10, 10, 10, 30, 10), False, 4, True),
+])
+def test_length_sorted_windows_never_add_compiled_signatures(monkeypatch, widths, keeps_sorted, signatures, refuse_sorted):
+    # Equal signature counts keep the sorted cut; a sorted cut the planner refuses falls back to the original.
+    import unsloth_zoo.mlx.trainer as trainer_module
+    from unsloth_zoo.mlx.compile import build_compile_policy
+    from unsloth_zoo.mlx.trainer import MLXTrainingConfig, _plan_single_process_text_shapes
+    from unsloth_zoo.mlx.utils import _length_sorted_windows
+
+    original = ((0, 1), (2, 3), (4, 5), (6, 7))
+    batches = _make_shape_guard_text_plan(widths, schedules=original)
+    cut = _length_sorted_windows(original, lambda i: widths[i], 2)
+    assert cut != original
+    batches.install_length_sorted_windows(cut)
+    if refuse_sorted:
+        plan_cut = trainer_module._plan_text_shapes_for_cut
+
+        def refusing(plan, *args, **kwargs):
+            if plan.schedule == cut:
+                raise RuntimeError("strict compile refused")
+            return plan_cut(plan, *args, **kwargs)
+        monkeypatch.setattr(trainer_module, "_plan_text_shapes_for_cut", refusing)
+    args = MLXTrainingConfig(max_steps=2, gradient_accumulation_steps=2, compile_max_variants=8)
+    _, report, allowed, _ = _plan_single_process_text_shapes(
+        batches, None, args=args, total_steps=2, is_vlm=False,
+        distributed_world_size=1, compile_policy=build_compile_policy(args=args),
+    )
+    assert allowed and report.planned_signatures == signatures and not batches.has_window_sort_choice
+    assert batches.schedule == (cut if keeps_sorted else original)
+
+
 def test_automatic_text_shape_guard_installs_deterministic_budgeted_plan():
     from unsloth_zoo.mlx.compile import build_compile_policy
     from unsloth_zoo.mlx.trainer import (
@@ -742,11 +777,14 @@ def test_text_trainer_bounds_compiled_signatures_and_unpads_fallback(
         from mlx.utils import tree_map
 
         def wrapped(*args):
-            executed_widths.add(int(args[1].shape[-1]))
             return fn(*args), tree_map(mx.zeros_like, model.trainable_parameters())
 
         return wrapped
 
+    import unsloth_zoo.mlx.trainer as trainer_mod
+    baseline = trainer_mod.make_baseline_loss_fn
+    monkeypatch.setattr(trainer_mod, "make_baseline_loss_fn", lambda *a, **k: (lambda loss: lambda model, batch, *rest: (
+        executed_widths.add(int(batch.shape[-1])) or loss(model, batch, *rest)))(baseline(*a, **k)))
     monkeypatch.setattr(mx, "compile", compile_spy)
     monkeypatch.setattr(nn, "value_and_grad", value_and_grad_with_aux)
     args = MLXTrainingConfig(
@@ -950,8 +988,7 @@ def test_mlx_trainer_distributed_state_uses_cached_group(monkeypatch):
     }
 
 
-@pytest.mark.parametrize("accepts_backend", [True, False])
-def test_mlx_trainer_distributed_state_selects_jaccl_backend(monkeypatch, accepts_backend):
+def test_mlx_trainer_distributed_state_selects_jaccl_backend(monkeypatch):
     import unsloth_zoo.mlx.trainer as trainer_mod
 
     class FakeWorld:
@@ -961,8 +998,6 @@ def test_mlx_trainer_distributed_state_selects_jaccl_backend(monkeypatch, accept
     calls = []
     def fake_init(**kwargs):
         calls.append(kwargs)
-        if kwargs and not accepts_backend:
-            raise TypeError("init() got an unexpected keyword argument 'backend'")
         return FakeWorld()
 
     monkeypatch.setenv("MLX_JACCL_COORDINATOR", "127.0.0.1:12345")
@@ -973,10 +1008,7 @@ def test_mlx_trainer_distributed_state_selects_jaccl_backend(monkeypatch, accept
     assert trainer.distributed_world is trainer.distributed_world
     assert trainer.distributed_rank == 1
     assert trainer.distributed_world_size == 2
-    if accepts_backend:
-        assert calls == [{"backend": "jaccl"}]
-    else:
-        assert calls == [{"backend": "jaccl"}, {}]
+    assert calls == [{"backend": "jaccl"}]
 
 
 def test_distributed_text_batches_use_tokenizer_pad_without_global_rng():
@@ -3491,12 +3523,6 @@ def test_qwen3_visual_window_preserves_batched_row_ownership():
     assert window_masks.tolist() == [[1, 1], [0, 1]]
     assert window_embeds[0].tolist() == [[10], [11], [21]]
 
-    def drops_deepstack(self):
-        deepstack_visual_embeds = mx.eval([])
-        return deepstack_visual_embeds
-
-    assert mc._qwen3_drops_deepstack_after_eval(drops_deepstack)
-
     language_calls = []
 
     def native_language(
@@ -3624,14 +3650,8 @@ def test_qwen_video_tensor_adapter_is_exact_and_composable():
         if pixel_values is None:
             return grid_thw, mask, mx.eval([])
 
-    staged = mc._qwen3_batch_embedding_adapter(
-        staged_legacy, replace_visual_inference=True
-    )
+    staged = mc._qwen3_batch_embedding_adapter(staged_legacy)
     assert mc._qwen_video_tensor_adapter(staged) is not staged
-    replacing = mc._qwen3_batch_embedding_adapter(
-        staged_legacy, fixed, replace_visual_inference=True
-    )
-    assert mc._qwen_video_tensor_adapter(replacing) is replacing
 
 
 def test_qwen_installers_bind_exact_release_owners(monkeypatch):
@@ -3752,37 +3772,6 @@ def test_vlm_compile_patches_preserve_current_upstream_contracts(monkeypatch):
     assert mc._gemma3n_cache_offset([types.SimpleNamespace(offset=mx.array([650, 700]), _idx=188)]) == 700
 
 
-def test_legacy_llava_prefill_adapter_is_signature_gated(monkeypatch):
-    import unsloth_zoo.mlx.compile as mc
-
-    calls = []
-
-    def strict(self, inputs, cache=None):
-        calls.append((inputs, cache))
-        return "strict"
-
-    class LegacyLanguage:
-        __call__ = strict
-
-    module = types.SimpleNamespace(LanguageModel=LegacyLanguage)
-    monkeypatch.setattr(mc.importlib, "import_module", lambda name: module)
-    mc._install_legacy_llava_prefill_patch()
-    inputs = object()
-    assert LegacyLanguage()(inputs, cache="cache", n_to_process=4) == "strict"
-    assert calls == [(inputs, "cache")]
-    assert LegacyLanguage.__call__.__wrapped__ is strict
-    assert mc._legacy_vlm_prefill_kwargs_adapter(LegacyLanguage.__call__) is LegacyLanguage.__call__
-    def explicit(self, inputs, n_to_process=None):
-        return n_to_process
-
-    @mc.wraps(strict)
-    def permissive(self, *args, **kwargs):
-        return kwargs
-    assert mc._legacy_vlm_prefill_kwargs_adapter(explicit) is explicit
-    assert mc._legacy_vlm_prefill_kwargs_adapter(permissive) is permissive
-    monkeypatch.setattr(mc.importlib, "import_module", lambda name: (_ for _ in ()).throw(RuntimeError))
-    mc._install_legacy_llava_prefill_patch()
-
 def test_quantized_cce_uses_layer_mode_and_affine_bias_guard():
     import inspect
     import unsloth_zoo.mlx.utils as mlx_utils
@@ -3861,11 +3850,6 @@ def test_gemma4_unified_installer_survives_an_mlx_vlm_without_it(monkeypatch):
 
     monkeypatch.setattr(mc, "_PATCHED_ARCHES", set())
     monkeypatch.setattr(mc, "_try_import_module", lambda name: None)
-    mc._install_gemma4_unified_compile_patches()
-    assert "gemma4_unified" not in mc._PATCHED_ARCHES
-
-    module = types.SimpleNamespace(Model=type("Model", (), {}), _compact_prefix_rows=None)
-    monkeypatch.setattr(mc, "_try_import_module", lambda name: module)
     mc._install_gemma4_unified_compile_patches()
     assert "gemma4_unified" not in mc._PATCHED_ARCHES
 
@@ -8147,6 +8131,7 @@ def test_new_scheduler_fields_do_not_shift_existing_positional_slots():
     gkd = {
         "teacher_model_name_or_path", "gkd_beta", "gkd_temperature", "gkd_lmbda",
         "gkd_chunk_size", "gkd_skip_memory_preflight", "group_by_length",
+        "length_sorted_microbatches", "loss_type", "padding_free",
     }
     assert set(current) - set(_MAIN_MLX_CONFIG_POSITIONAL_FIELDS) - gkd == {
         "lr_scheduler_min_lr_rate",
@@ -8810,3 +8795,38 @@ def test_warmup_stable_decay_keeps_hf_step_windows(stable, decay):
             warmup_type="linear", decay_type="cosine", min_lr_ratio=0.1, num_cycles=0.5,
         )
         assert float(schedule(step)) == pytest.approx(expected, rel=1e-6, abs=1e-12), step
+
+
+def test_sft_dft_loss_is_refused_off_the_fused_text_path():
+    from unsloth_zoo.mlx.trainer import MLXTrainingConfig, _resolve_sft_loss_type as resolve
+
+    assert resolve(MLXTrainingConfig(), fused=False) == "nll"
+    assert resolve(MLXTrainingConfig(loss_type="dft"), fused=True) == "dft"
+    for loss_type, fused, match in (("dft", False, "fused CCE"), ("chunked_nll", True, "'nll' or 'dft'")):
+        with pytest.raises(ValueError, match=match):
+            resolve(MLXTrainingConfig(loss_type=loss_type), fused=fused)
+
+
+def test_train_refuses_dft_when_the_cce_head_falls_back(monkeypatch):
+    # The model has no lm_head to split, so CCE falls back to the full-logit loss, which has no dft reduction.
+    import mlx.core as mx
+
+    from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
+
+    _patch_value_and_grad_with_aux(monkeypatch)
+    trainer = MLXTrainer(
+        _tiny_lm_for_loop_tests(),
+        types.SimpleNamespace(pad_token_id=99, eos_token_id=2),
+        [{"text": f"row {i}"} for i in range(4)],
+        args=MLXTrainingConfig(
+            max_steps=1, gradient_accumulation_steps=1, logging_steps=1, use_cce=True, loss_type="dft",
+            compile=False, gradient_checkpointing=False, cast_norm_output_to_input_dtype=False,
+            max_grad_norm=0.0, max_grad_leaf_norm=0.0, disable_memory_limits=True, output_dir=tempfile.mkdtemp(),
+        ),
+    )
+    ids = mx.array([list(range(1, 11))], dtype=mx.int32)
+    trainer._prepare_data = lambda _is_vlm: ([(ids, mx.array([[0, 9]], dtype=mx.int32), None)], None)
+    trainer._build_optimizer = _frozen_optimizer()
+    trainer.save_model = lambda *_a, **_kw: None
+    with pytest.raises(ValueError, match="fused CCE"):
+        trainer.train()

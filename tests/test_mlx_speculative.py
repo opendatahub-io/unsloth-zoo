@@ -12,7 +12,8 @@ pytest.importorskip("mlx.core")
 from unsloth_zoo.mlx.speculative import (
     SizedTreeBudget,
     TreeBudget,
-    DraftController, NgramProposer, RoundPlan, RowPlan, RowState, SpeculativeEngine, _Calibration, _CycleCosts, _Ema, _upper,
+    TreeCalibration,
+    DraftController, NgramProposer, RoundPlan, RowPlan, RowState, SpeculativeEngine, _Calibration, _CycleCosts, _Ema, _bucket, _upper,
 )
 
 
@@ -367,6 +368,65 @@ def test_folded_replay_does_not_make_a_profitable_draft_lose_to_plain():
     assert controller.plan(states).kind == "round"
 
 
+def test_a_long_prompt_priming_is_charged_once_per_reply_not_per_round():
+    controller = DraftController(max_depth = 1, can_copy = False)
+    states = []
+    _run(controller, _Machine(draft_slope = 0.3, verify_slope = 0, overhead = 0.7), [([0.2], None)],
+         rounds = 500, states = states)
+    controller._credit = 0
+    state = states[0]
+    state.stats.probe_at["draft"] = state.stats.tokens + 1000
+    state.catch_up, state.folded_replay, state.priming = 4096, False, 4096
+    for timed in (False, True):
+        controller.catch_up_cost = _Ema()
+        if timed:
+            controller.catch_up_cost.update_time(controller._plain_step(1) / 100, 1.0)
+        state.remaining = 256
+        assert controller.plan(states).kind == "round"
+        state.remaining = 2
+        assert controller.plan(states).kind == "plain"
+    per_pair, state.remaining, state.priming = controller.catch_up_cost.value, 256, 4000
+    plan = RoundPlan("round", rows = (RowPlan("draft", 1),), split = True)
+    share = 96 * per_pair + 4000 * per_pair * state.stats.expected(plan.rows[0]) / 256
+    full = controller.round_seconds(plan, [state])
+    assert controller.round_seconds(plan, [state], expected = state.stats.expected(plan.rows[0])) == pytest.approx(full - 4096 * per_pair + share)
+    hopeful = state.stats.expected(plan.rows[0], 1.0)
+    assert controller.score(plan, [state], optimism = 1.0) == hopeful / controller.round_seconds(plan, [state], expected = hopeful)
+    controller._probe, controller._probe_left, controller._credit = controller._identity(plan, 1), 2, 0.0
+    assert controller._choose([RoundPlan("plain", 1), plan], [state], 1)[1] is False
+    pair = RoundPlan("round", rows = (RowPlan("draft", 1), RowPlan()), split = True)
+    controller._probe, controller._probe_left = controller._identity(pair, _bucket(2)), 2
+    assert controller._choose([RoundPlan("plain", 1), pair], [state, RowState(state.stats)], _bucket(2))[1] is True
+    assert controller._regret(plan, RoundPlan("plain", 1), [state]) == pytest.approx(
+        full - state.stats.expected(plan.rows[0]) * controller._plain_step(1))
+    state.priming = 0
+    assert controller.round_seconds(plan, [state], expected = state.stats.expected(plan.rows[0])) == full
+    state.priming = 4000
+    lone = RoundPlan("round", rows = (RowPlan("draft", 1), RowPlan()), split = True)
+    other = RowState(state.stats, remaining = 256)
+    assert controller.round_seconds(lone, [state, other], expected = 3.0) == controller.round_seconds(lone, [state, other])
+    assert controller.score(lone, [state, other]) == controller.score(lone, [state, other], planning = False)
+    assert controller._replay_seconds(4096, [state, other], 3.0) == 4096 * per_pair
+    state.remaining = 2
+    assert controller.round_seconds(plan, [state], expected = state.stats.expected(plan.rows[0])) == full
+    rows = [SimpleNamespace(state = RowState(controller.new_reply()), remaining = 256, speculates = False,
+                            draft = SimpleNamespace(ready = True, pending_pairs = 4096, prefix = prefix))
+            for prefix in (SimpleNamespace(tokens = [0] * 4000), None)]
+    engine = _bare_engine(SpeculativeEngine, _rows = rows, controller = controller)
+    assert [row.priming for row in engine._states()] == [4000, 0]
+
+
+def test_a_priming_draft_competes_with_a_copy_at_its_share():
+    controller = DraftController(max_depth = 1)
+    states = []
+    _run(controller, _Machine(draft_slope = 0.3, verify_slope = 0, overhead = 0.7), [([0.9], None)], rounds = 500, states = states)
+    controller.catch_up_cost.update_time(controller._plain_step(1) / 100, 1.0)
+    state = states[0]
+    state.catch_up, state.folded_replay, state.priming, state.remaining, state.copy_available = 4096, False, 4096, 256, 1
+    state.stats.copy = _Ema(0.0)
+    assert [row.source for row in controller._round_at(2, [state]).rows] == ["draft"]
+
+
 @pytest.mark.parametrize("backlogs", [(10,), (10, 2)])
 def test_synchronous_replay_is_not_credited_as_overlapped_drafting(backlogs):
     controller = DraftController(max_depth = 2, can_copy = False)
@@ -541,6 +601,22 @@ def test_short_budgets_never_plan_empty_drafts():
         if plan.kind == "round":
             assert all(row.length for row in plan.rows if row.source == "draft")
             controller.record_round(plan, states, [0] * len(states), seconds = 1.0, draft_seconds = 0.1)
+
+
+def test_a_reply_running_out_of_tokens_keeps_the_width_the_next_one_starts_at():
+    controller, machine, states = DraftController(max_depth = 4, can_copy = False), _Machine(draft_slope = 0.05), []
+    _run(controller, machine, [([0.9, 0.7, 0.4, 0.2], None)], rounds = 800, states = states)
+    held = controller._current
+    assert held[1] == "round" and held[2] > 2
+    for budget in (2, 1):
+        states[0].remaining = budget
+        plan = controller.plan(states)
+        assert plan.width < held[2]
+        if plan.kind == "round":
+            controller.record_round(plan, states, [0], seconds = machine.verify(1, plan.width), draft_seconds = 0.0)
+    assert controller._current == held
+    controller._current, states[0].remaining = (*held[:2], 2), held[2]
+    assert controller.plan(states).width == held[2] and controller._current == held
 
 
 def test_copy_probe_displaces_a_winning_drafter():
@@ -731,7 +807,7 @@ def test_the_bare_engine_has_every_attribute_init_sets():
 
     names = _init_attributes(SpeculativeEngine)
     # The flags _verify branches on: if the reader stops finding them, the helper is reading nothing.
-    assert {"_exact", "_invariant", "lm", "cache", "_verify_forward"} <= names
+    assert {"_exact", "_invariant", "_marked_rows", "lm", "cache", "_verify_forward"} <= names
     engine = _bare_engine(SpeculativeEngine)
     assert all(getattr(engine, name) is None for name in names)
 
@@ -766,6 +842,57 @@ def test_only_the_verify_forward_is_built_as_a_verify_block():
     engine._verify_forward = lambda lm, inputs, cache: seen.append(marked()) or (type("Out", (), {"logits": None}), None)
     engine._verify(None)
     assert seen == [True] and not marked()
+
+
+@pytest.mark.parametrize("family, marked", [("inkling2", True), ("qwen3_5", False)])
+def test_only_inkling2_is_verified_through_its_marked_call(family, marked):
+    import importlib
+    from types import SimpleNamespace
+
+    import mlx.nn as nn
+    from unsloth_zoo.mlx.speculative import SpeculativeEngine
+
+    try:
+        language = importlib.import_module(f"mlx_vlm.models.{family}.language")
+        importlib.import_module("mlx_vlm.speculative.common").verify_forward
+    except (ImportError, AttributeError):
+        pytest.skip(f"mlx-vlm has no {family} or no verify_forward")
+
+    class Bare(language.LanguageModel):
+        def __init__(self):
+            nn.Module.__init__(self)
+
+    engine = SpeculativeEngine(SimpleNamespace(language_model = Bare()), DraftController(max_depth = 4))
+    from mlx_vlm.models.linear import DECODE_BLOCK_SIZE
+
+    assert engine._marked_rows == (DECODE_BLOCK_SIZE if marked else 0)
+
+
+@pytest.mark.parametrize("length, marked_call", [(8, True), (9, False)])
+def test_a_marked_family_verifies_a_decode_sized_block_in_one_call_marked_as_verifying(length, marked_call):
+    from types import SimpleNamespace
+
+    import mlx.core as mx
+    from unsloth_zoo.mlx.speculative import SpeculativeEngine
+
+    calls, transaction, inputs = [], object(), mx.zeros((1, length), dtype = mx.int32)
+
+    def lm(inputs, cache, **kwargs):
+        calls.append((inputs, cache, kwargs))
+        return SimpleNamespace(logits = "logits", gdn_states = transaction)
+
+    def forward(model, inputs, cache, **kwargs):
+        calls.append(("verify_forward", inputs, cache, kwargs))
+        return SimpleNamespace(logits = "chunked"), "chunks"
+
+    engine = _bare_engine(SpeculativeEngine, _marked_rows = 8, lm = lm, cache = "cache", _kwargs = lambda: {"capture_layer_ids": [5]},
+                          _hidden = lambda out: "hidden", _verify_forward = forward)
+    if marked_call:
+        assert engine._verify(inputs) == ("logits", "hidden", transaction)
+        assert calls == [(inputs, "cache", {"speculative_verify": True, "capture_layer_ids": [5]})]
+    else:
+        assert engine._verify(inputs) == ("chunked", "hidden", "chunks")
+        assert calls == [("verify_forward", inputs, "cache", {"capture_layer_ids": [5]})]
 
 
 @pytest.mark.parametrize("history_only", [True, False])
@@ -1180,8 +1307,14 @@ def test_tree_budget_runs_the_widest_tree_until_measured_then_the_best_rate_and_
     before = budget.trees[16].value
     budget.observe(8, [1], 1)
     assert budget.trees[16].value == before
-    picks = [budget.choose() for _ in range(2 * budget.PROBE_EVERY)]
-    assert picks.count(16) == 2 and picks.count(8) == 2 * budget.PROBE_EVERY - 2
+    # That far from paying, the widest tree is probed rarely; one near paying runs every round, while the best tree beats the chain.
+    picks = [budget.choose() for _ in range(budget.PROBE_SETTLED_EVERY)]
+    assert picks.count(16) == 1 and picks.count(8) == budget.PROBE_SETTLED_EVERY - 1
+    near = TreeBudget({8: 1.0, 16: 1.15}, {8: 0.58}, trained_rows = 8)
+    for _ in range(near.MIN_SAMPLES):
+        near.choose(), near.observe(16, [1, 2, 3, 4, 5, 6, 9], 3)
+    assert near._rate(near.trees[8], 1.0, 8) > near._rate(near.chains[8], 0.58, 8) > near._rate(near.trees[16], 1.15, 16)
+    assert {near.choose() for _ in range(2 * near.PROBE_EVERY)} == {16}
     # Deep paths past rank 8 pay for the rows.
     for _ in range(4 * budget.MIN_SAMPLES):
         budget.observe(16, [1, 2, 9, 10, 11, 12, 13, 14], 2)
@@ -1201,14 +1334,22 @@ def test_a_sized_tree_budget_verifies_the_rows_its_lattice_pays_for():
     # Confident nodes pay for every row; hopeless ones for none past the narrowest.
     assert budget.size([(0.9, 1), (0.9, 2), (0.9, 3), (0.9, 4)]) == 5
     assert budget.size([(0.1, 1), (0.01, 2), (0.01, 3), (0.01, 4)]) == 3
-    # Nodes of a depth that keep failing stop being priced at their promise, those of another depth keep theirs.
-    nodes = [(0.9, 1), (0.6, 2), (0.6, 3), (0.6, 4)]
+    budget.pinned = 4   # while the load times a width, whatever the lattice
+    assert budget.size([(0.9, 1), (0.9, 2), (0.9, 3), (0.9, 4)]) == 4 and budget.size([(0.9, 1)]) == 2
+    budget.pinned = 0
+    # At the rate rounds ran at, a poor lattice stops paying for the rows its own best ratio would take.
+    nodes, poor = [(0.9, 1), (0.6, 2), (0.6, 3), (0.6, 4)], [(0.25, depth) for depth in range(1, 5)]
+    budget = SizedTreeBudget({3: 1.0, 5: 1.2})
+    for cycle in range(budget.RATE_ROUNDS):
+        assert budget.size(poor) == (5 if (cycle + 1) % budget.PROBE_EVERY else 3)   # every few rounds measure the other width
+        budget.observe(5, {1, 2, 3}, 1.2 * cycle)
+    assert budget.size(poor) == 3 and budget.size(nodes) == 5
+    assert budget.size([(0.5, 1), (0.5, 2), (0.37, 3), (0.37, 4)]) == 5   # pays at the wide rounds' rate, not at the narrow cycle's
+    budget = SizedTreeBudget({3: 2.0, 5: 4.0})
+    for cycle in range(budget.RATE_ROUNDS):
+        assert budget.size(nodes) == (3 if (cycle + 1) % budget.PROBE_EVERY else 5)
+        budget.observe(3, set(), 2.0 * cycle)
     assert budget.size(nodes) == 5
-    for cycle in range(256):
-        budget.size(nodes)
-        budget.observe(5, {1}, float(cycle))
-    assert budget.accepted[1] / budget.promised[1] > 1 and budget.accepted[3] / budget.promised[3] < 0.01
-    assert budget.size(nodes) == 3
     # Live cycles replace the load's price, a long gap is no cycle, and the rest scale with what replies measure.
     budget = SizedTreeBudget({3: 1.0, 4: 2.0, 5: 3.0})
     budget.size(nodes)
@@ -1234,6 +1375,47 @@ def test_a_sized_tree_budget_verifies_the_rows_its_lattice_pays_for():
         budget.observe(picks[-1], {1, 2, 3, 4}, float(cycle))
     assert [picks[round - 1] for round in range(8, 65, 8)] == [3, 4] * 4 and picks[127] == 3
     assert {pick for round, pick in enumerate(picks, 1) if round % 8 or round > 64 and round % 64} == {5}
+
+
+def test_tree_calibration_refits_each_depth_from_the_children_of_accepted_rows():
+    import math
+    import mlx.core as mx
+    import numpy as np
+    rng, calibration, truth = random.Random(0), TreeCalibration(3), ((-1.0, 0.5), (1.0, 1.5))
+    prior = calibration.parameters
+    assert np.allclose(prior, [[TreeCalibration.PRIOR[0]] * 3, [TreeCalibration.PRIOR[1]] * 3])
+    for cycle in range(16 * calibration.REFIT_EVERY):
+        # A chain of rows 1, 2 and 4 and row 1's hopeless sibling: a row is accepted at its depth's rate, under an accepted parent.
+        qs = [rng.uniform(0.05, 0.95) for _ in range(3)]
+        rates = [1 / (1 + math.exp(-(a + b * math.log(q / (1 - q))))) for (a, b), q in zip(truth, qs)]
+        path = [0] + ([1, 2][: 1 + (rng.random() < rates[1])] if rng.random() < rates[0] else [])
+        rows = 5 if cycle < 20 else 4   # row 4, at the third depth, in too few rounds to fit
+        calibration.observe([0, 1, 2, 1, 3][:rows], [-1, 0, 1, 0, 2][:rows], [0.0, *map(math.log, qs[:2]), -30.0, -0.1][:rows], path)
+        if cycle + 2 == calibration.REFIT_EVERY:
+            assert calibration.parameters is prior
+    assert abs(calibration.alpha[0] + 1.0) < 0.4 and abs(calibration.beta[0] - 0.5) < 0.2
+    assert abs(calibration.alpha[1] - 1.0) < 0.4 and abs(calibration.beta[1] - 1.5) < 0.4
+    assert (calibration.alpha[2], calibration.beta[2]) == TreeCalibration.PRIOR and calibration._seen[2] < calibration.MIN_RECORDS
+    assert calibration.parameters.shape == (2, 3) and calibration.parameters.dtype == mx.float32
+    assert np.allclose(calibration.parameters, [calibration.alpha, calibration.beta], atol = 1e-6)
+    # Records far from the fit, sure nodes all rejected, where a free Newton step leaves any sane fit and comes back.
+    calibration = TreeCalibration(2)
+    for _ in range(2 * calibration.REFIT_EVERY):
+        calibration.observe([0, 1, 1], [-1, 0, 0], [0.0, 0.0, 0.0], [0])
+    alpha, beta = calibration.alpha[0], calibration.beta[0]
+    assert 1 / (1 + math.exp(-(alpha + beta * 13.8))) < 0.1 and -8 <= alpha < 0 and 0.1 <= beta < 1
+    # Records all one way move a depth off the prior only as far as they outweigh it.
+    calibration = TreeCalibration(1)
+    for _ in range(4 * calibration.REFIT_EVERY):
+        calibration.observe([0, 1], [-1, 0], [0.0, math.log(0.5)], [0, 1])
+    assert 3.0 < calibration.alpha[0] < 4.2
+    # One confident q, a quarter accepted: undamped Newton steps landed at the bounds and promised acceptance near 1.
+    calibration, logq = TreeCalibration(1), math.log(1 / (1 + math.exp(-4.0)))
+    for round_ in range(4 * calibration.REFIT_EVERY):
+        calibration.observe([0, 1], [-1, 0], [0.0, logq], [0, 1] if round_ % 4 == 0 else [0])
+        if (round_ + 1) % calibration.REFIT_EVERY == 0:
+            promised = 1 / (1 + math.exp(-(calibration.alpha[0] + 4.0 * calibration.beta[0])))
+            assert promised < 0.5 and (round_ < calibration.REFIT_EVERY or abs(promised - 0.25) < 0.03), (round_, promised)
 
 
 def test_a_sized_budget_times_no_cycle_across_replies_of_one_round():

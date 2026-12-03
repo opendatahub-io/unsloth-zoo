@@ -29,7 +29,18 @@ from fla.utils import (
 BKV_LIST = [64, 128] if check_shared_mem() else ([32, 64] if check_shared_mem('ada') else [32])
 NUM_WARPS = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8]
 # Unsloth: fla PR #1399 (issue #1327, triton #10590): Blackwell + Triton < 3.8 dv_local races at 8 warps.
-BLACKWELL_8_WARP_RACE = IS_NVIDIA_BLACKWELL and not TRITON_ABOVE_3_8_0
+# IS_NVIDIA_BLACKWELL reads only the device current at import, while these configs and the autotune
+# cache serve every device in the process: a Blackwell card anywhere keeps 8 warps out.
+def _any_visible_blackwell():
+    if not IS_NVIDIA:
+        return False
+    try:
+        return any(torch.cuda.get_device_capability(i)[0] in (10, 12) for i in range(torch.cuda.device_count()))
+    except Exception:
+        return IS_NVIDIA_BLACKWELL
+
+
+BLACKWELL_8_WARP_RACE = (IS_NVIDIA_BLACKWELL or _any_visible_blackwell()) and not TRITON_ABOVE_3_8_0
 CHUNK_BWD_DV_LOCAL_NUM_WARPS = [2, 4] if BLACKWELL_8_WARP_RACE else NUM_WARPS
 
 
@@ -315,7 +326,10 @@ def chunk_bwd_kernel_dqkwg(
         b_h = tl.load(p_h, mask=m_h, other=0.0)
         b_dh = tl.load(p_dh, mask=m_h, other=0.0)
         if USE_G:
-            b_dg_last += (tl.sum(b_h * b_dh))
+            # Unsloth: reduce h * dh in fp32. h / dh are stored in k.dtype, and a 16-bit
+            # product + tree sum over the [BV, BK] tile loses the gate gradient (and
+            # overflows to inf in fp16 for large states).
+            b_dg_last += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32))
         # [BT, BV] @ [BV, BT] -> [BT, BT]
         b_ds += tl.dot(b_do, tl.trans(b_v))
         # [BT, BV] @ [BV, BK] -> [BT, BK]

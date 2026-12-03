@@ -14,10 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Granite-4 hybrid: float32 norm weights (high precision layernorm) must not feed float32 into 16-bit Linears.
-
-CPU bf16 stands in for the GPU bf16 / fp16 mismatch ("float != BFloat16" at mamba in_proj without autocast).
-"""
+"""Granite-4 hybrid: float32 norm weights must not feed float32 into 16-bit Linears (mamba in_proj)."""
 
 import inspect
 
@@ -41,11 +38,17 @@ def _set_stock(monkeypatch):
 
 
 def _apply_granite_patches(monkeypatch):
-    # Every patch this module registers, applied through the registry rather than by name.
     _set_stock(monkeypatch)
     monkeypatch.setattr(gm.GraniteMoeHybridDecoderLayer, "forward", gm.GraniteMoeHybridDecoderLayer.forward)
     for fn in TEMPORARY_PATCHES:
         if fn.__module__ == patch.__name__: fn()
+
+
+def _norm(cls, hidden_size):
+    # transformers 5.23 gated norm needs group_size; two groups per row, so keep grouping.
+    if "group_size" in inspect.signature(cls.__init__).parameters:
+        return cls(hidden_size, group_size = hidden_size // 2)
+    return cls(hidden_size)
 
 
 def _tiny_model(dtype, float32_norms):
@@ -87,7 +90,7 @@ def test_16bit_model_float32_norms_lora_backward_without_autocast(dtype, monkeyp
 def test_norm_casts_only_float32_weight_16bit_input_no_autocast(name, monkeypatch):
     _apply_granite_patches(monkeypatch)
     cls = getattr(gm, name)
-    norm = cls(16)
+    norm = _norm(cls, 16)
     stock = _stock(name)
     x = torch.randn(3, 16)
     for weight_dtype, input_dtype in [(torch.float32, torch.float32), (torch.bfloat16, torch.bfloat16),

@@ -27,6 +27,7 @@ import re
 import types
 from typing import Optional, List, Union
 
+import sys
 import torch
 import torch.nn as nn
 
@@ -319,6 +320,17 @@ def _dequantize_bnb4bit_expert_weights(weight, target_dtype: torch.dtype):
     """
     if not _is_bnb4bit_param(weight):
         return None
+    if not torch.compiler.is_compiling():
+        # UNSLOTH_MOE_EXPERT_CACHE stacks may hold the memory this decode needs: drop them once and retry.
+        cache = sys.modules.get("unsloth_zoo.temporary_patches.moe_expert_cache")
+        if cache is not None and cache.EXPERT_CACHE_STATS.get("bytes"):
+            return cache.with_expert_cache_oom_retry(
+                lambda: _dequantize_bnb4bit_expert_weights_once(weight, target_dtype)
+            )
+    return _dequantize_bnb4bit_expert_weights_once(weight, target_dtype)
+
+
+def _dequantize_bnb4bit_expert_weights_once(weight, target_dtype):
     dequant = None
     try:
         from unsloth_zoo.temporary_patches.moe_triton_kernels import nf4_dequant_triton
@@ -345,8 +357,7 @@ _LOGGED_BACKENDS = set()
 
 
 def _log_moe_bnb4bit_backend_once(experts_module, message: str):
-    # Not while tracing: Dynamo guards on the set, so the first traced add makes gradient checkpoint recompute pick a
-    # different graph (CheckpointError on first backward).
+    # Not while tracing: Dynamo guards the set, so the recompute differs (CheckpointError).
     if torch.compiler.is_compiling():
         return
     key = (id(type(experts_module)), message)
@@ -480,10 +491,9 @@ def _forward_generic_experts_eagerly(resolve_backend, self, hidden_states, top_k
     """Kept out of compiled regions: traced there, the backend recomputed a different graph under
     gradient checkpointing (CheckpointError). Unsloth's per-layer block compile keeps one graph per
     layer across the recompute, so inside it (UNSLOTH_DECODE_COMPILE set) the backend is traced,
-    resolved ahead of time: the resolver's cache-file checks are not traceable."""
-    backend = None
-    if torch.compiler.is_compiling():
-        backend = _moe_utils._CACHED_FORWARD_MOE_BACKEND
+    resolved ahead of time: the resolver's cache-file checks are not traceable. Eager calls reuse it
+    too: the resolver re-reads moe_utils.py per call."""
+    backend = _moe_utils._CACHED_FORWARD_MOE_BACKEND
     if backend is None:
         backend = resolve_backend()
     return backend(self, hidden_states, top_k_index, top_k_weights)
@@ -759,8 +769,7 @@ pass
 
 
 # ============================================================================
-# PEFT LoRA support for stacked-MoE bnb 4-bit experts: exposes the logical 3-D shape to ParamWrapper; merge/unmerge runs
-# dequant, add, requant so merge_and_unload() works on packed storage.
+# PEFT LoRA for stacked-MoE bnb 4-bit experts: logical 3-D shape; merge dequant-add-requant.
 # ============================================================================
 
 class _ParamShapeProxy:
@@ -781,8 +790,7 @@ class _ParamShapeProxy:
 
     @property
     def dtype(self):
-        # Report the pre-quant compute dtype as param.dtype so PEFT's tensor.to(param.dtype) casts do not truncate bf16
-        # LoRA deltas to the uint8 packed storage dtype.
+        # param.dtype: pre-quant compute dtype, so PEFT casts never truncate bf16 LoRA deltas.
         quant_state = getattr(self._param, "quant_state", None)
         qs_dtype = getattr(quant_state, "dtype", None) if quant_state is not None else None
         if qs_dtype is not None and (qs_dtype.is_floating_point or qs_dtype.is_complex):
@@ -997,6 +1005,16 @@ def _bnb4bit_expert_weight_conversions(hf_quantizer):
                 if isinstance(value, list):
                     input_dict[key] = value[0]
             weight = input_dict.pop(self.param_name)
+            # A floating-point expert in its logical 3-D shape is dense: stale stats
+            # beside it would make from_prequantized read its bytes as packed nf4.
+            # Packed payloads are flattened to [n, 1], also under a float quant_storage.
+            if weight.is_floating_point() and weight.dim() == 3:
+                if UNSLOTH_ENABLE_LOGGING:
+                    logger.info(
+                        f"Unsloth: {full_layer_name} is stored dense ({weight.dtype}); "
+                        f"ignoring the quantization stats beside it: {sorted(input_dict)}"
+                    )
+                return _cast_unquantized_passthrough(self, {self.param_name: weight})
             module, _ = get_module_from_name(model, full_layer_name)
             new_value = Params4bit.from_prequantized(
                 data=weight,

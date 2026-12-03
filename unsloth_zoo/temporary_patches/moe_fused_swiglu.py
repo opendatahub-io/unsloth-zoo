@@ -17,7 +17,7 @@
 
 eager_rounding=True replays the eager ATen op chain (bit-identical fwd + bwd); False rounds once.
 UNSLOTH_MOE_FUSED_SWIGLU: 0 off, 1 eager frames only (default), 2 also compiled frames. CUDA only
-(no ROCm: div.rn / fma pinned through PTX / libdevice); a failed launch falls back to the eager chain."""
+(no ROCm: div.rn / rcp.rn pinned through PTX); a failed launch falls back to the eager chain."""
 
 __all__ = [
     "ACT_SILU",
@@ -38,6 +38,7 @@ import warnings
 
 import torch
 import torch.nn.functional as F
+from unsloth_zoo.rocm_build import is_rocm_torch
 
 try:
     import triton
@@ -94,7 +95,7 @@ def fused_swiglu_supported(gate_up: torch.Tensor) -> bool:
         and (_STATE["compiled"] or not torch.compiler.is_compiling())
         and gate_up.is_cuda
         and (torch.compiler.is_compiling() or type(gate_up) is torch.Tensor)  # no DTensor / subclasses
-        and torch.version.hip is None
+        and not is_rocm_torch(torch)
         and gate_up.dtype in _DTYPES
         and (gate_up.dtype != torch.bfloat16 or _bf16_capable(gate_up))
         and gate_up.dim() >= 1
@@ -293,8 +294,8 @@ if triton is not None:
             s = _rnd(_div_rn(g, 1.0 + libdevice.exp(-g)), ROUND, DT)
             d_up = dy * s
             d_s = _rnd(dy * u, ROUND, DT)
-            # nvcc contracts silu_backward's inner mul-add to an fma.
-            d_gate = (d_s * sig) * libdevice.fma(g, 1.0 - sig, 1.0)
+            # nvcc fuses this mul-add to an fma; tl.fma since Triton main removed libdevice.fma.
+            d_gate = (d_s * sig) * tl.fma(g, 1.0 - sig, 1.0)
         d_gate = d_gate.to(DT)
         d_up = d_up.to(DT)
         if INTERLEAVED:
@@ -486,20 +487,28 @@ def _identity(t):
     return t
 
 
+def _detached(t):
+    # A probe failing before its backward leaves the graph unfreed: an op saving its own output would hold itself.
+    return t.detach()
+
+
 def fused_swiglu_self_check(device, dtype, act, interleaved, alpha = 1.702, limit = 7.0) -> bool:
     """Cached bitwise probe of fused fwd + bwd vs eager autograd; eager ATen bits change across torch releases."""
     key = ("self_check", str(device), dtype, int(act), bool(interleaved), float(alpha), float(limit))
     hit = _CACHE.get(key)
     if hit is not None:
         return hit
-    if torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing():
+    if torch.compiler.is_compiling():
         return False
+    with torch.cuda.device(device):
+        if torch.cuda.is_current_stream_capturing():
+            return False
     ok = False
-    # First call may sit in a non-reentrant checkpoint region; identity saved_tensors_hooks (innermost wins) keep the
+    # First call may sit in a non-reentrant checkpoint region; own saved_tensors_hooks (innermost wins) keep the
     # probe self-contained, since outer hooks would count its tensors (CheckpointError) and its grad would trigger a
     # nested recompute.
     try:
-        hooks = torch.autograd.graph.saved_tensors_hooks(_identity, _identity)
+        hooks = torch.autograd.graph.saved_tensors_hooks(_detached, _identity)
         hooks.__enter__()
     except Exception:
         return False  # hooks disabled here (e.g. a functorch transform): eager now, probe again later

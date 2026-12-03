@@ -35,6 +35,10 @@ from ._gc_passes import collect_garbage
 from .utils import _get_dtype, Version
 from .hf_utils import dtype_from_config, set_dtype_in_config, HAS_TORCH_DTYPE
 
+# Feature flag read by unsloth: patch_model_and_tokenizer gives fused 4-bit expert stacks (bare Params4bit) the
+# compute dtype. unsloth routes 4-bit loads to pre-quantized repos with such stacks only when this is True.
+BARE_PARAMS4BIT_COMPUTE_DTYPE = True
+
 def patch_compiling_bitsandbytes():
     # All Unsloth Zoo code licensed under LGPLv3
     os.environ["UNSLOTH_PATCHED"] = "1"
@@ -44,15 +48,13 @@ def patch_compiling_bitsandbytes():
         if os.environ.get("UNSLOTH_ENABLE_LOGGING", "0") == "1":
             print("Unsloth: Bitsandbytes >= 0.46.0 supports torch.compile - enabling.")
     else:
-        # Disable dynamo on Linear4bit, Linear8bit etc
         if os.environ.get("UNSLOTH_ENABLE_LOGGING", "0") == "1":
             print("Unsloth: Bitsandbytes < 0.46.0 does not support torch.compile - disabling.")
         for x in ["bitsandbytes.nn.modules", "peft.tuners.lora.bnb",]:
             try:
                 module = importlib.import_module(x)
             except ImportError as e:
-                # Only an absent package (the missing module is the target or one of its parents) gets an install hint;
-                # any other ImportError, such as a broken transitive dependency, must surface its real error.
+                # Install hint only for absent packages; other ImportErrors re-raise as-is.
                 missing = getattr(e, "name", "") or ""
                 target_missing = isinstance(e, ModuleNotFoundError) and missing and (
                     x == missing or x.startswith(missing + ".")
@@ -189,6 +191,34 @@ def _drop_inductor_cache_dir_in_compile_location():
 pass
 
 
+_ALLOW_CUSTOM_AUTOGRAD_ENV = "TORCHINDUCTOR_AUTOGRAD_CACHE_ALLOW_CUSTOM_AUTOGRAD"
+
+
+def allow_custom_autograd_functions_in_aot_cache():
+    """Custom autograd.Functions (fused LoRA) otherwise bypass the AOTAutograd cache. Safe: dynamo traces
+    their forward and backward into the cache key, so an edit misses. A user's env setting wins."""
+    if _ALLOW_CUSTOM_AUTOGRAD_ENV in os.environ:
+        return False
+    try:
+        import torch._functorch.config as functorch_config
+    except Exception:
+        return False
+    name = "autograd_cache_allow_custom_autograd_functions"
+    if not hasattr(functorch_config, name):
+        return False
+    try:
+        # torch >= 2.12 keeps config per thread; checkpoint recomputes compile on autograd's thread.
+        from unsloth_zoo.torch_config import set_torch_config
+        set_torch_config(functorch_config, name, True)
+    except Exception:
+        try:
+            setattr(functorch_config, name, True)
+        except Exception:
+            return False
+    return getattr(functorch_config, name, False) is True
+pass
+
+
 def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
     # All Unsloth Zoo code licensed under LGPLv3
     assert(type(debug) is bool)
@@ -239,17 +269,19 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
     # Cache kernel generations for faster restarts. See
     # https://pytorch.org/tutorials/recipes/torch_compile_caching_tutorial.html
     # https://dev-discuss.pytorch.org/t/impact-of-multithreading-and-local-caching-on-torch-compile/2498/3
-    os.environ["TORCHINDUCTOR_FX_GRAPH_CACHE"] = "1"
-    os.environ["TORCHINDUCTOR_AUTOTUNE_REMOTE_CACHE"] = "1"
+    # setdefault: a user's "0" opts out. No TORCHINDUCTOR_AUTOTUNE_REMOTE_CACHE: it needs a Redis
+    # server, and on OSS torch every autotune cache it forces on fails to connect and logs.
+    os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
     # Duplicate functions break hashing if Inductor's cache shares the compiled cache folder.
     _drop_inductor_cache_dir_in_compile_location()
 
     # https://github.com/sayakpaul/diffusers-torchao?tab=readme-ov-file#things-to-keep-in-mind-when-benchmarking
-    os.environ["ENABLE_AOT_AUTOGRAD_CACHE"] = "1"
+    os.environ.setdefault("ENABLE_AOT_AUTOGRAD_CACHE", "1")
     # ENABLE_AOT_AUTOGRAD_CACHE is no longer read by torch >= 2.12; the
     # AOTAutograd cache env override was renamed. Set the current name too so
     # backward graphs are also cached on disk across process restarts.
-    os.environ["TORCHINDUCTOR_AUTOGRAD_CACHE"] = "1"
+    os.environ.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "1")
+    allow_custom_autograd_functions_in_aot_cache()
 
     # Torch compile arguments
     torch_compile_arguments = [
@@ -264,10 +296,12 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
         # "config.reorder_for_compute_comm_overlap = True", # # enable reordering pass for increasing overlap between compute and communication
         f"config.max_autotune = {O3}", # enable slow autotuning passes to select algorithms
         f"config.max_autotune_pointwise = {O3}", # enable slow autotuning passes to select pointwise/reductions algorithms
+        # Cold start: 1 pointwise launch config instead of 2-6 timed ones; O3 max_autotune_pointwise still tunes.
+        "config.triton.autotune_pointwise = False",
         f"config.max_autotune_gemm = False", # GEMM is unnecessary
         "config.max_autotune_gemm_backends = 'ATEN,TRITON,CPP'", # Not much faster
         "config.autotune_fallback_to_aten = True", # Fallback to ATEN backend
-        "config.autotune_multi_device = True", # If autotuning in subprocess, whether to use multiple devices
+        # No autotune_multi_device: int()-parses CUDA_VISIBLE_DEVICES (UUID / MIG masks raise) and tunes on every visible card.
         f"config.coordinate_descent_tuning = {O3}",
         f"config.aggressive_fusion = {O3}", # Careful changes results!
         # [TODO] COMBO KERNELS makes everything slower!
@@ -275,9 +309,7 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
         # "config.combo_kernel_foreach_dynamic_shapes = True",
         "config.freezing = False", # Freezes weights --> ** only useful for inference **
         # f"config.triton.multi_kernel = {O3}", # use tuning to pick between different subkernels
-        "config.cuda.enable_cuda_lto = True",
-        "config.cuda.use_fast_math = True",
-        f"config.cuda.compile_opt_level = {'-O2' if O3 else '-O1'}",
+        # No cuda.* knobs: CUTLASS only (left out above), and deprecated cutlass.* aliases that warn on 2.16.
         # See torch.compile, the missing manual
         # https://docs.google.com/document/d/1y5CRfMLdwEoF1nTk9q8qEu1mgMUuUtvhklPKJ2emLU8
         # f"config.emulate_precision_casts = {not debug}", # Force X.to(f32).to(f16) instead of X.to(f16)
@@ -313,8 +345,12 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
     pass
     _log_skips = debug or os.environ.get("UNSLOTH_ENABLE_LOGGING", "0") == "1"
     from unsloth_zoo.log import logger
+    def _is_deprecated(config, argument):
+        _key = argument.split("=", 1)[0].strip()[len("config."):]
+        return getattr(getattr(config, "_config", {}).get(_key), "deprecated", False)
     import torch._inductor.config as config
     for _try_compile_argument in torch_compile_arguments:
+        if _is_deprecated(config, _try_compile_argument): continue
         try:    exec(_try_compile_argument)
         except Exception as _error:
             if _log_skips: logger.warning(f"Unsloth: Skipped Inductor `{_try_compile_argument}` on torch {torch.__version__}: {_error!r}")
@@ -322,8 +358,7 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
     import torch._dynamo.config as config
     for _try_dynamo_argument in torch_dynamo_arguments:
         # Torch 2.13 deprecates inline_inbuilt_nn_modules (always True) and warns on every write.
-        _key = _try_dynamo_argument.split("=", 1)[0].strip()[len("config."):]
-        if getattr(getattr(config, "_config", {}).get(_key), "deprecated", False): continue
+        if _is_deprecated(config, _try_dynamo_argument): continue
         try:    exec(_try_dynamo_argument)
         except Exception as _error:
             if _log_skips: logger.warning(f"Unsloth: Skipped Dynamo `{_try_dynamo_argument}` on torch {torch.__version__}: {_error!r}")
@@ -512,9 +547,36 @@ def _cast_large_param(param, dtype):
     return _cast_via_host_chunked(param, dtype)
 
 
+def _storage_free(t):
+    # pipeline_sharded_loading stand-in: one element expanded.
+    return t.dim() > 0 and t.numel() > 1 and not any(t.stride())
+
+
+def _cast_data(t, dtype):
+    if t.dtype == dtype:
+        return
+    if _storage_free(t) and t.is_floating_point():
+        scalar = t.data.as_strided((), (), t.data.storage_offset())
+        t.data = scalar.to(dtype).expand(t.shape)
+    else:
+        t.data = t.data.to(dtype)
+
+
+def _cast_storage_free(module, dtype):
+    for t in list(module.parameters()) + list(module.buffers()):
+        if _storage_free(t) and t.is_floating_point():
+            _cast_data(t, dtype)
+
+
+def _module_to(module, dtype):
+    _cast_storage_free(module, dtype)
+    module.to(dtype)
+
+
 def _bounded_cast_module(module, dtype):
     """`module.to(dtype)` without a full extra copy of any large parameter on the device or the host.
     `.to("cpu", dtype=...)` holds both copies on the host: 10.5 GiB for gemma-4 E4B, which OOM-kills a Colab T4 VM."""
+    _cast_storage_free(module, dtype)
     for param in module.parameters(recurse = False):
         if (
             param.dtype.is_floating_point
@@ -640,16 +702,16 @@ def patch_model_and_tokenizer(
         # Convert any remaining bfloat16 parameters
         for name, param in model.named_parameters():
             if hasattr(param, "_pre_set_compute_dtype"):
-                param.data = param.data.to(param._pre_set_compute_dtype)
+                _cast_data(param, param._pre_set_compute_dtype)
             elif param.dtype == torch.bfloat16:
-                param.data = param.data.to(torch.float16)
+                _cast_data(param, torch.float16)
 
         # Also convert buffers (like position embeddings)
         for name, buffer in model.named_buffers():
             if hasattr(buffer, "_pre_set_compute_dtype"):
-                buffer.data = buffer.data.to(buffer._pre_set_compute_dtype)
+                _cast_data(buffer, buffer._pre_set_compute_dtype)
             elif buffer.dtype == torch.bfloat16:
-                buffer.data = buffer.data.to(torch.float16)
+                _cast_data(buffer, torch.float16)
     elif correct_dtype == torch.float16:
         # A pre-quantized checkpoint keeps its skipped layers and biases in the bfloat16 it was saved in. On a GPU without bfloat16 (T4) Inductor skips every graph reading one, so a non-reentrant checkpoint recompute stops matching its forward (unsloth#3459).
         # A module pin covers its whole subtree: the pass below moves it with module.to().
@@ -667,6 +729,9 @@ def patch_model_and_tokenizer(
             # bfloat16 quant storage (FSDP-QLoRA) packs 4-bit weights into a bfloat16 tensor.
             if getattr(param, "quant_state", None) is not None:
                 continue
+            if _storage_free(param):
+                _cast_data(param, torch.float16)
+                continue
             if param.device.type == "cuda":
                 _cast_devices.add(param.device)
                 if param.numel() * param.element_size() >= _FORCED_FLOAT32_STAGE_BYTES:
@@ -681,7 +746,7 @@ def patch_model_and_tokenizer(
     # Upcast ot downcast if explicitly set
     for name, module in model.named_modules():
         if hasattr(module, "_pre_set_compute_dtype"):
-            module.to(module._pre_set_compute_dtype)
+            _module_to(module, module._pre_set_compute_dtype)
     pass
 
     # Correct dtype
@@ -754,6 +819,20 @@ def patch_model_and_tokenizer(
 
             if hasattr(module, "compute_dtype"):
                 module.compute_dtype = setted_dtype
+        elif not do_forced_float32:
+            # Fused MoE expert stacks quantized in place (bare Params4bit, moe_utils_bnb4bit) dequantize to
+            # quant_state.dtype too. A pre-quantized checkpoint stores the dtype it was quantized in, so one
+            # made in bfloat16 would dequantize its experts in bfloat16 on a float16 GPU (T4: slower, more
+            # memory, and not the float16 weights a quantize-on-load gives). A quantize-on-load stack already
+            # has the load dtype here; forced float32 keeps the stacks as loaded.
+            setted_dtype = getattr(module, "_pre_set_compute_dtype", correct_dtype)
+            for param in module.parameters(recurse = False):
+                quant_state = getattr(param, "quant_state", None)
+                if quant_state is None or type(quant_state) is list:
+                    continue
+                if getattr(quant_state, "dtype", None) in (torch.float16, torch.bfloat16, torch.float32) \
+                    and setted_dtype in (torch.float16, torch.bfloat16, torch.float32):
+                    quant_state.dtype = setted_dtype
         pass
         # Downcast RoPE embedding to correct data type
         if downcast_rope and ((name.endswith("rotary_emb") or hasattr(module, "cos_cached"))):
@@ -1125,7 +1204,6 @@ if (_transformers_bnb is None or not hasattr(_transformers_bnb, "_replace_with_b
         return not should_not_convert
 
     _quantizers_utils.should_convert_module = _unsloth_should_convert_module
-    # Also patch the imported reference in bitsandbytes module
     if _transformers_bnb is not None and hasattr(_transformers_bnb, "should_convert_module"):
         _transformers_bnb.should_convert_module = _unsloth_should_convert_module
 pass

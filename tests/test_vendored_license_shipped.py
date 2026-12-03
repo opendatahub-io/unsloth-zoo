@@ -8,8 +8,7 @@ _VENDORED = os.path.join(_REPO_ROOT, "unsloth_zoo", "_vendored")
 
 
 def _load_licenses_module():
-    # Load by file path to avoid importing unsloth_zoo (it pulls in the patching machinery); setuptools packages.find
-    # ships every .py under _vendored, so the module reaches the wheel.
+    # Load by path to avoid importing unsloth_zoo; packages.find ships all _vendored .py files.
     path = os.path.join(_VENDORED, "_licenses.py")
     spec = importlib.util.spec_from_file_location("unsloth_zoo_vendored_licenses", path)
     mod = importlib.util.module_from_spec(spec)
@@ -43,3 +42,11 @@ def test_embedded_vllm_license_is_apache_and_matches():
     assert lic.VLLM_LICENSE.strip() == _read("vllm", "LICENSE").strip()
     assert lic.VLLM_MANIFEST.strip() == _read("vllm", "MANIFEST").strip()
     assert "vllm-project/vllm/pull/48792" in lic.NOTICE
+
+
+def test_embedded_attn_gym_license_is_bsd_and_matches():
+    lic = _load_licenses_module()
+    assert "BSD 3-Clause License" in lic.ATTN_GYM_LICENSE
+    assert lic.ATTN_GYM_LICENSE.strip() == _read("attn_gym", "LICENSE").strip()
+    assert lic.ATTN_GYM_MANIFEST.strip() == _read("attn_gym", "MANIFEST").strip()
+    assert "meta-pytorch/attention-gym" in lic.NOTICE

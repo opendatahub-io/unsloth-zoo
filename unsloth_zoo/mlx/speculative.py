@@ -71,12 +71,7 @@ __all__ = [
 
 
 class NgramProposer:
-    """Prompt lookup: continue the prompt from where the reply's last tokens occur in it.
-
-    Only the prompt is indexed. A reply repeating itself is a poor predictor of what it
-    says next, while a reply quoting the prompt (code under edit, a document being
-    summarised) keeps quoting it.
-    """
+    """Only the prompt is indexed: a reply repeating itself predicts poorly, one quoting the prompt well."""
 
     def __init__(
         self,
@@ -130,14 +125,7 @@ class RowPlan:
 
 @dataclass(frozen = True)
 class RoundPlan:
-    """A plain window of ``length`` steps, or one verify round over ``rows``.
-
-    ``split`` asks the engine to evaluate drafts and catch-up before building the verify, so
-    the round's components can be timed apart. A nonzero ``controller_depth`` marks a round
-    drafted deeper than planned; acceptance learns only through that depth. ``trim`` asks
-    the controller to choose the verified prefix from the drafter's confidences. A nonzero
-    ``tree`` verifies that many rows of a best-first draft tree in the round's place.
-    """
+    """Deeper-than-planned rounds (nonzero controller_depth) teach acceptance only at that depth."""
 
     kind: Literal["plain", "round"]
     length: int = 0
@@ -356,6 +344,7 @@ class RowState:
     remaining: int | None = None
     catch_up: int = 0
     folded_replay: bool = False
+    priming: int = 0
 
 
 @dataclass
@@ -373,28 +362,9 @@ def _bucket(batch: int) -> int:
 
 
 class DraftController:
-    """Chooses each round by expected tokens per second, measured on this machine.
-
-    A round verifies ``[pending, draft...]`` for every row of the batch at one width; each
-    row's draft comes from the drafter, from a copy of its prompt, or from nothing. It
-    competes with a window of plain decoding. Acceptance is kept per reply (conditional per
-    drafted position, one rate for copies), seeded from the load's aggregate. Time is kept per
-    component, since the components move independently: verify by batch size and width,
-    drafting per row by depth, drafter catch-up per token, plain decoding per step by batch
-    size, and the drafting a fused round hides behind building its verify, by batch size. A candidate is worth its expected emitted tokens over its expected seconds, so a
-    drafter forward or a catch-up is paid for only where it earns more than a free copy.
-
-    Plain decoding is timed as the pipelined decode it is, so a drafter that loses to ordinary
-    decoding at some batch size converges to ordinary decoding there. Unmeasured entries are
-    extrapolated; close or stale rivals are re-measured on a token clock, each probe only once
-    the time it is expected to lose fits ``explore_fraction`` of the time recorded so far.
-    ``fixed_depth`` never trades drafting for plain decoding: each row drafts exactly ``max_depth`` (fewer at a reply's end) unless a copy is expected to emit more; only a step where no row can draft or copy decodes plainly.
-
-    With a drafter that reports each drafted position's probability (``trims``), a drafting round
-    drafts at full depth and ``trim`` then verifies the width that maximizes that round's own
-    expected tokens per second, from the calibrated probabilities; every ``full_every``-th such
-    round verifies them all, so deep positions keep calibrating.
-    """
+    """Each round picked by measured tokens/sec vs plain decoding; drafter forward or catch-up paid
+    only if it beats a free copy; fixed_depth never trades drafting for plain decoding; with
+    trims, width picked by calibrated tokens/sec and every full_every-th round verifies all"""
 
     def __init__(
         self,
@@ -496,12 +466,12 @@ class DraftController:
         self._plan_epoch = 0
 
     _PRIOR_ACCEPTANCE = 0.7
-    # Priors until measured, relative to a plain step: a round pays a sync more than a plain
-    # step, a verified row a little, a drafted token a drafter forward, a catch-up token less.
+    # Plain-step priors: round sync, verified row, drafter forward per draft, cheaper catch-up.
     _ROUND_OVERHEAD = 1.2
     _VERIFY_SLOPE = 0.03
     _DRAFT_SLOPE = 0.25
     _CATCH_UP = 0.1
+    _BACKLOG_CATCH_UP = 0.005
     _COPY_PROBE = 4
     _STALL_RATIO = 2.0
     _EXHAUSTIVE_ROWS = 6
@@ -590,7 +560,17 @@ class DraftController:
         hidden = self.hidden_drafting.get(bucket)
         return drafting if hidden is None or hidden.value is None else max(drafting - hidden.value, 0.0)
 
-    def round_seconds(self, plan: RoundPlan, rows: Sequence[RowState], width: int | None = None) -> float:
+    def _replay_seconds(self, pairs: int, rows: Sequence[RowState], expected: float | None = None) -> float:
+        state = rows[0] if expected is not None and len(rows) == 1 and pairs else None
+        if state is None or not state.priming or state.remaining is None or state.remaining <= self.max_depth + 1:
+            return pairs * self._catch_up_seconds()
+        # A lone row's prompt priming is paid once per reply, so it costs its share over the tokens left; untimed, it replays in chunks.
+        value = self.catch_up_cost.value
+        per_pair = self._plain_step(1) * self._BACKLOG_CATCH_UP if value is None else value
+        return (pairs - state.priming) * self._catch_up_seconds() + state.priming * per_pair * expected / state.remaining
+
+    def round_seconds(self, plan: RoundPlan, rows: Sequence[RowState], width: int | None = None,
+                      expected: float | None = None) -> float:
         bucket = _bucket(len(rows))
         drafting = sum(self._draft_seconds(row.length) for row in plan.rows if row.source == "draft")
         draft_rows = [state for row, state in zip(plan.rows, rows) if row.source == "draft"]
@@ -598,13 +578,14 @@ class DraftController:
         if not replay:
             drafting += sum(state.catch_up for state in draft_rows) * self._catch_up_seconds()
         verify = self._copy_seconds if all(row.source == "copy" for row in plan.rows) else self._verify_seconds
-        return verify(bucket, width or plan.width) + replay * self._catch_up_seconds() + self._drafting_paid(bucket, drafting)
+        return verify(bucket, width or plan.width) + self._replay_seconds(replay, rows, expected) + self._drafting_paid(bucket, drafting)
 
-    def score(self, plan: RoundPlan, rows: Sequence[RowState], width: int | None = None, optimism: float = 0.0) -> float:
+    def score(self, plan: RoundPlan, rows: Sequence[RowState], width: int | None = None, optimism: float = 0.0,
+              planning: bool = True) -> float:
         if plan.kind == "plain":
             return len(rows) / self._plain_step(_bucket(len(rows)))
         expected = sum(state.stats.expected(row, optimism) for row, state in zip(plan.rows, rows))
-        return expected / self.round_seconds(plan, rows, width)
+        return expected / self.round_seconds(plan, rows, width, expected if planning else None)
 
     @staticmethod
     def _cap(state: RowState, length: int) -> int:
@@ -647,7 +628,8 @@ class DraftController:
         best_score = tokens / self._copy_seconds(bucket, width) if best.width > 1 else 0.0
         for gain, chosen in scored:
             drafting = sum(option[4] for option in chosen)
-            replay = self._replay_pairs([rows[option[2]] for option in chosen]) * self._catch_up_seconds() if has_replay else 0.0
+            pairs = self._replay_pairs([rows[option[2]] for option in chosen]) if has_replay else 0
+            replay = self._replay_seconds(pairs, rows, tokens + gain) if pairs else 0.0
             if has_replay and not replay:
                 drafting += sum(rows[option[2]].catch_up for option in chosen) * self._catch_up_seconds()
             rate = (tokens + gain) / (verify + replay + self._drafting_paid(bucket, drafting))
@@ -808,6 +790,11 @@ class DraftController:
         if self._probe_left > 0:
             # A probe runs a few rounds: one sample moves a rarely drafted position too little.
             probe = next((p for p in candidates if self._identity(p, bucket) == self._probe), None)
+            if (probe is not None and probe.kind == "round" and len(rows) == 1 and probe.rows[0].source == "draft"
+                    and rows[0].priming and not rows[0].folded_replay):
+                # Its width can now draft a prompt still to prime, which only a probe admitted at that price may pay.
+                best = max(candidates, key = lambda plan: self.score(plan, rows))
+                probe = probe if self._affordable(probe, best, rows) else None
             if probe is not None:
                 self._probe_left -= 1
                 self._reference = max(self.score(plan, rows) for plan in candidates)
@@ -841,7 +828,6 @@ class DraftController:
                 self._probe, self._probe_left = self._identity(probe, bucket), self.probe_rounds - 1
                 self._reference = top
                 if self.score(probe, rows) * self.probe_margin < top:
-                    # A rival that keeps losing is re-measured exponentially less often.
                     gap = self._stale_gap.get(self._probe, self.stale_after)
                     self._stale_gap[self._probe] = min(2 * gap, self.max_stale_after)
                 return self._shorten(probe), True
@@ -851,7 +837,10 @@ class DraftController:
             best = RoundPlan("plain", min(self._window, best.length))
         else:
             self._window = self.min_window
-        self._current = identity
+        held = self._current
+        # A reply's last rounds are only as wide as it has tokens left: they do not unseat the width the next reply starts at.
+        if held is None or held[1] != "round" or any(state.remaining is None or state.remaining >= held[2] for state in rows):
+            self._current = identity
         return best, False
 
     def _worth(self, plan: RoundPlan, rows: Sequence[RowState]) -> float:
@@ -872,7 +861,7 @@ class DraftController:
 
     def _regret(self, probe: RoundPlan, best: RoundPlan, rows: Sequence[RowState]) -> float:
         seconds = self.round_seconds(probe, rows) if probe.kind == "round" else probe.length * self._plain_step(_bucket(len(rows)))
-        return seconds * max(0.0, 1.0 - self.score(probe, rows) / self.score(best, rows))
+        return seconds * max(0.0, 1.0 - self.score(probe, rows, planning = False) / self.score(best, rows))
 
     def _affordable(self, probe: RoundPlan, best: RoundPlan, rows: Sequence[RowState], rounds: int = 1) -> bool:
         return self._regret(probe, best, rows) * rounds <= self._credit
@@ -888,8 +877,7 @@ class DraftController:
             self._credit -= charged * max(0.0, 1.0 - emitted / (charged * self._reference))
 
     def _source_probe(self, plan: RoundPlan, rows: Sequence[RowState], depth: int | None = None) -> tuple[RoundPlan, dict[int, str]]:
-        # A source that loses gets no samples to win back with, whatever beat it, so each row
-        # retries its unused sources, exponentially less often while they keep losing.
+        # Losing sources get no samples; each row retries unused ones, exponentially rarer.
         base = list(plan.rows) if plan.kind == "round" else [RowPlan()] * len(rows)
         probing = {}
         for i, state in enumerate(rows):
@@ -936,10 +924,7 @@ class DraftController:
         self._measured_at[(bucket, "plain")] = self.steps
 
     def deepening_pays(self, plan: RoundPlan, rows: Sequence[RowState], retry: bool = False) -> bool:
-        """Whether rounds drafted past ``plan``'s depth have emitted tokens faster than ``plan`` would; assumed so for the first few.
-        Trimmed ones compare their cycles with the regular cycle of the width the trim would have verified instead. With
-        ``retry``, a losing verdict admits one deeper round after a doubling gap of tokens: a verdict no deeper round can
-        revise would let the few rounds of its trial decide for the whole load."""
+        """Deeper rounds are assumed to pay at first; a retry admits one after a doubling gap."""
         if self.deepened_cost.count < self._DEEPENED_TRIAL:
             return True
         reference = self.deepened_reference.value if self.deepened_profile is not None else self.round_seconds(plan, rows)
@@ -960,8 +945,7 @@ class DraftController:
         return self._extrapolate(sorted(self.deepened_profile[1].items()), width, 0.0)
 
     def _deepened_seconds(self, cycle: _CycleCosts, width: int) -> float:
-        # The load's timed shape at this reply's level: the mean excess of its deepened cycles over the shape (roughly
-        # constant: re-drafting a block not prefetched deep), or before two of them, its regular full-width cycle's.
+        # Deepened excess over the shape (roughly constant); before two, the regular cycle.
         excess = self._deepened_excess
         offset = sum(excess) / len(excess) if len(excess) >= 2 else cycle.seconds(self.max_depth + 1) - self.deepened_profile[0]
         return max(self._deepened_shape(width) + offset, 1e-9)
@@ -1001,13 +985,9 @@ class DraftController:
         confidences: Sequence[Sequence[float] | None] | None = None,
         cycle_seconds: float | None = None,
     ) -> None:
-        """Account a finished round; ``accepted[i]`` counts row ``i``'s accepted drafts.
-
-        ``seconds`` is the whole round. A split round times its parts apart; a fused round,
-        whose drafting overlaps building its verify, measures how much of the drafting it hid.
-        A ``first_use`` round, which also ran one-off first-use work, updates no cost and leaves its width unmeasured.
-        A ``trim`` round's ``confidences`` (each row's drafted-position probabilities) calibrate those that were verified.
-        """
+        """Accounting: accepted[i] counts row i's drafts; split rounds time parts apart; fused
+        rounds measure the drafting they hid; first_use rounds update no cost, width unmeasured;
+        trim rounds calibrate verified drafts."""
         self._plan_epoch += 1
         bucket = _bucket(len(rows))
         alpha = self.acceptance_alpha
@@ -1098,14 +1078,12 @@ class DraftController:
 
 
 class TreeBudget:
-    """How many rows of a best-first draft tree a round verifies, or a chain instead: the most tokens per second at this
-    Mac's cycle costs measured at load (``{rows: seconds}``, as `warm_speculative_rounds` times them) and the tokens rounds
-    actually emitted. A round of the widest tree holds the narrower trees and the chain of its lattice, so each tells what
-    they would have emitted on the same text: no calibration of the drafter's probabilities, and until enough such
-    rounds are in, or one in ``PROBE_EVERY`` rounds after, a round runs the widest tree."""
+    """Tree or chain by measured tokens/sec; widest tree runs until enough rounds score the rest,
+    then runs unless under PROBE_SETTLED_RATE of the best; if under, best runs and widest one
+    round in PROBE_SETTLED_EVERY."""
 
     MIN_SAMPLES = 24
-    PROBE_EVERY = 8
+    PROBE_EVERY, PROBE_SETTLED_EVERY, PROBE_SETTLED_RATE = 8, 64, 0.95
     ALPHA = 1 / 32
     # A shallower tree or chain, on the trained block's own lattice, accepts this much more than on a deeper block's.
     TRAINED_BLOCK_GAIN = 1.035
@@ -1136,37 +1114,107 @@ class TreeBudget:
         """The rows of the next tree; 0 for a chain."""
         widest = max(self.tree_costs)
         self._since_wide += 1
-        if self.trees[widest].count < self.MIN_SAMPLES or self._since_wide >= self.PROBE_EVERY:
+        if self.trees[widest].count < self.MIN_SAMPLES:
             self._since_wide = 0
             return widest
-        rows = max(self.tree_costs, key = lambda n: self._rate(self.trees[n], self.tree_costs[n], n))
+        rate = lambda n: self._rate(self.trees[n], self.tree_costs[n], n)
+        rows = max(self.tree_costs, key = rate)
+        settled = rate(widest) < self.PROBE_SETTLED_RATE * rate(rows)
+        if self._since_wide >= (self.PROBE_SETTLED_EVERY if settled else self.PROBE_EVERY):
+            self._since_wide = 0
+            return widest
         chain = max(self._rate(self.chains[w], cost, w) for w, cost in self.chain_costs.items())
-        return rows if self._rate(self.trees[rows], self.tree_costs[rows], rows) >= chain else 0
+        if rate(rows) < chain:
+            return 0
+        return rows if settled else widest
+
+
+class TreeCalibration:
+    """Node acceptance given its parent, sigmoid(alpha + beta * logit q) per depth, refit from
+    verified children by bounded ridge Newton steps toward PRIOR; a free fit diverges."""
+
+    RECORDS, MIN_RECORDS, REFIT_EVERY, STEPS, HALVINGS = 512, 32, 32, 4, 12
+    ALPHA_BOUND, BETA_BOUNDS = 8.0, (0.1, 4.0)
+    # (alpha, beta) about where DFlash2 selectors' fits settle at every depth: a confident q promises more than it keeps.
+    PRIOR = (-0.5, 0.65)
+
+    def __init__(self, depths: int):
+        self.alpha, self.beta = np.full(depths, self.PRIOR[0]), np.full(depths, self.PRIOR[1])
+        self._logits, self._hits = np.zeros((depths, self.RECORDS)), np.zeros((depths, self.RECORDS))
+        self._seen = [0] * depths
+        self._rounds = 0
+        self.parameters = mx.array(np.stack([self.alpha, self.beta]), mx.float32)
+
+    def observe(self, depths: Sequence[int], parents: Sequence[int], logq: Sequence[float], path: Sequence[int]) -> None:
+        walked = set(path)   # the verified rows the target took, from row 0
+        for row in range(1, len(parents)):
+            if parents[row] in walked:
+                depth = depths[row] - 1
+                at = self._seen[depth] % self.RECORDS
+                q = min(max(math.exp(logq[row]), 1e-6), 1.0 - 1e-6)
+                self._logits[depth, at], self._hits[depth, at] = math.log(q / (1.0 - q)), row in walked
+                self._seen[depth] += 1
+        self._rounds += 1
+        if self._rounds % self.REFIT_EVERY == 0:
+            self._refit()
+
+    def _refit(self) -> None:
+        seen = np.array(self._seen)
+        ready = seen >= self.MIN_RECORDS
+        if not ready.any():
+            return
+        x, y = self._logits, self._hits
+        kept = (np.arange(self.RECORDS) < seen[:, None]).astype(np.float64)
+        alpha, beta = self.alpha, self.beta
+
+        def loss(a, b):
+            z = a[:, None] + b[:, None] * x
+            softplus = np.maximum(z, 0.0) + np.log1p(np.exp(-np.abs(z)))   # np.logaddexp is 5x slower
+            return (kept * (softplus - y * z)).sum(1) + 0.5 * ((a - self.PRIOR[0]) ** 2 + (b - self.PRIOR[1]) ** 2)
+
+        for _ in range(self.STEPS):
+            p = 1.0 / (1.0 + np.exp(-(alpha[:, None] + beta[:, None] * x)))
+            weight, residual = kept * p * (1.0 - p), kept * (p - y)
+            g_alpha, g_beta = alpha - self.PRIOR[0] + residual.sum(1), beta - self.PRIOR[1] + (residual * x).sum(1)
+            h_alpha, h_cross, h_beta = 1.0 + weight.sum(1), (weight * x).sum(1), 1.0 + (weight * x * x).sum(1)
+            det = h_alpha * h_beta - h_cross * h_cross
+            free = beta - (h_alpha * g_beta - h_cross * g_alpha) / det
+            next_beta = np.clip(free, *self.BETA_BOUNDS)
+            # A slope held at a bound leaves the offset its own step, not its share of a step the slope did not take.
+            step = np.where(next_beta == free, (h_beta * g_alpha - h_cross * g_beta) / det, g_alpha / h_alpha)
+            next_alpha = np.clip(alpha - step, -self.ALPHA_BOUND, self.ALPHA_BOUND)
+            # Full Newton steps oscillate between the bounds once records saturate the sigmoid: halve until the loss falls.
+            before, scale = loss(alpha, beta) * (1 + 1e-12), np.ones_like(alpha)   # rounding at the optimum is not a rise
+            for halving in range(self.HALVINGS + 1):
+                worse = loss(alpha + scale * (next_alpha - alpha), beta + scale * (next_beta - beta)) > before
+                if not worse.any():
+                    break
+                scale = np.where(worse, 0.0 if halving == self.HALVINGS else scale / 2, scale)
+            alpha, beta = alpha + scale * (next_alpha - alpha), beta + scale * (next_beta - beta)
+        self.alpha, self.beta = np.where(ready, alpha, self.alpha), np.where(ready, beta, self.beta)
+        self.parameters = mx.array(np.stack([self.alpha, self.beta]), mx.float32)
 
 
 class SizedTreeBudget:
     """Each round's rows on a sparse target, where each row brings its own experts: as many of the round's lattice's best
-    nodes as pay for their rows, from each node's path probability, scaled by how often nodes of its depth were accepted,
-    against each width's cycle as replies measure it. The load's costs, scaled to the reply's context, price the rest."""
+    nodes as add more tokens than their seconds yield at the rate rounds run at, from each node's calibrated path
+    probability and each width's cycle as replies measure it. The load's costs, scaled to the reply's context, price the rest."""
 
-    ALPHA = 1 / 32
     COST_ALPHA = 1 / 8
+    RATE_ALPHA, RATE_ROUNDS = 1 / 64, 16   # until this many rounds set the rate, a round sizes by its own best ratio
     # A gap longer than this many cycles is a reply's start or a plain window, not a width's cycle, unless as many follow it.
     GAP_CYCLES = 3
-    # Accepted over promised by depth at the start, as measured: deeper nodes promise more than they keep.
-    DEPTH_ACCEPTANCE = (0.9, 0.8, 0.65, 0.55, 0.5)
     # A width never verified stays priced by the load's noisy timing, so every few rounds verify the least measured one.
     PROBE_EVERY, PROBE_SETTLED_EVERY, PROBE_SAMPLES = 8, 64, 4
     # A round costs about two plain steps.
     MIN_ROUND_TOKENS = 2.0
+    pinned = 0   # while the load times a width, the rows every round verifies
 
     def __init__(self, tree_costs: dict[int, float]):
         self.load_costs = dict(tree_costs)
         self.live = {rows: _Ema() for rows in tree_costs}
-        depths = range(1, max(tree_costs))
-        self.accepted = {depth: 0.5 * self.DEPTH_ACCEPTANCE[min(depth, len(self.DEPTH_ACCEPTANCE)) - 1] for depth in depths}
-        self.promised = {depth: 0.5 for depth in depths}
-        self._nodes, self._last, self._gaps, self._rounds, self._reply = (), None, 0, 0, None
+        self._emitted, self._spent = _Ema(), _Ema()
+        self._last, self._gaps, self._rounds, self._reply = None, 0, 0, None
         self.samples = dict.fromkeys(tree_costs, 0)
 
     def choose(self) -> int:
@@ -1174,8 +1222,7 @@ class SizedTreeBudget:
         return max(self.load_costs)
 
     def yields_to_controller(self, state: RowState, trained: int) -> bool:
-        """Whether this round goes to the controller, which weighs plain windows and copies: its exploration costs about
-        2% on text trees serve well, so only drafts not paying for a round do."""
+        """Drafts not paying a round yield; exploring costs ~2% where trees serve text well."""
         return state.stats.expected(RowPlan("draft", trained)) < self.MIN_ROUND_TOKENS
 
     def _cost(self, rows: int) -> float:
@@ -1187,12 +1234,16 @@ class SizedTreeBudget:
 
     def size(self, nodes: Sequence[tuple[float, int]]) -> int:
         """The rows to verify, from each node after the anchor, best first: its path probability and depth."""
-        self._nodes = nodes
-        tokens, best, best_rate = 1.0, min(self.load_costs), 0.0
-        for rows, (probability, depth) in enumerate(nodes, 2):
-            tokens += self.accepted[depth] / self.promised[depth] * probability
-            if rows in self.live and (rate := tokens / self._cost(rows)) > best_rate:
-                best, best_rate = rows, rate
+        if self.pinned:
+            return min(self.pinned, len(nodes) + 1)
+        rate = self._emitted.value / self._spent.value if self._emitted.count >= self.RATE_ROUNDS else None
+        tokens, best, most = 1.0, min(self.load_costs), -math.inf
+        for rows, (probability, _) in enumerate(nodes, 2):
+            tokens += probability
+            if rows in self.live:
+                value = tokens / self._cost(rows) if rate is None else tokens - rate * self._cost(rows)
+                if value > most:
+                    best, most = rows, value
         self._rounds += 1
         stale = min(self.samples, key = self.samples.get)
         every = self.PROBE_EVERY if self.samples[stale] < self.PROBE_SAMPLES else self.PROBE_SETTLED_EVERY
@@ -1205,9 +1256,8 @@ class SizedTreeBudget:
 
     def observe(self, rows: int, ranks: Sequence[int], end: float) -> None:
         """A round of the last sized lattice verified ``rows`` rows and walked the nodes taken in the order ``ranks``, by ``end``."""
-        for rank, (probability, depth) in enumerate(self._nodes[: rows - 1], 1):
-            self.accepted[depth] += self.ALPHA * ((rank in ranks) - self.accepted[depth])
-            self.promised[depth] += self.ALPHA * (probability - self.promised[depth])
+        self._emitted.update(1 + len(ranks), self.RATE_ALPHA)
+        self._spent.update(self._cost(rows), self.RATE_ALPHA)
         if self._last is not None:
             if end - self._last < self.GAP_CYCLES * self._cost(rows) or self._gaps >= self.GAP_CYCLES:
                 self.live[rows].update(end - self._last, self.COST_ALPHA)
@@ -1233,9 +1283,8 @@ def _position_seed(seed: int, position: int) -> int:
 
 
 class _RowSampler:
-    """Draws the token at absolute position ``p`` from a key of (seed, p), so a draw depends only on
-    its logits and position: rejected positions consume nothing, and rounds, plain windows and
-    batch membership leave the random stream unchanged."""
+    """Draws the token at absolute position ``p`` from key (seed, p): a draw depends only on logits
+    and p; rejected positions consume nothing, and rounds and batching leave it unchanged."""
 
     def __init__(self, params: SamplingParams):
         self.temperature = params.temperature
@@ -1267,18 +1316,7 @@ class _RowSampler:
 
 @dataclass(eq = False)
 class EngineRow:
-    """A prefilled reply joining the engine.
-
-    ``cache`` holds the prompt; ``pending`` is the last sampled token, already emitted but not yet
-    forwarded; ``emitted`` counts the tokens emitted so far, ``pending`` included, and is the
-    position of the next draw. ``hidden`` is the target's last-layer hidden ``[1, N, H]`` at the
-    last N prompt positions, which a drafter starts from. A row speculates only if ``drafts`` and
-    each of its ``processors`` sets ``history_only = True``: after its first call its output depends
-    only on the ``(tokens, logits)`` it is given, so it can be asked about positions that are then
-    rejected; or defines ``settle(tokens)``, which is given the row's committed history when the row
-    joins and after every token taken, while its calls may run ahead of it by tokens that are then
-    rejected.
-    """
+    """Rows speculate only if drafts and processors set history_only = True, or define settle(tokens)."""
 
     cache: list
     pending: int
@@ -1395,8 +1433,7 @@ def _features(drafter, out) -> mx.array:
 
 
 def probe_drafter(target, drafter, length: int) -> list:
-    """The cache entries one row of ``drafter`` holds after ``length`` prompt tokens, from the features a row
-    starts from; the drafter evaluates nothing, and the target forward is as lazy as the target's own."""
+    """Drafter cache after ``length`` prompt tokens from row features; nothing is evaluated."""
     from mlx_vlm.models.cache import make_prompt_cache
 
     from .inference import native_lane_projections
@@ -1420,10 +1457,9 @@ def _language_call(family: str):
 
 
 def _rows_trimmed(transaction):
-    """``transaction`` committing a ragged block row by row in qwen4_exp's QSA caches too.
-
-    Their ``prepare``/``finalize`` roll each row's rejected tail out, but mlx-vlm's commit takes that path only for a
-    cache exposing ``keys``, which ``BatchQSAKVCache`` does not, so it trimmed every row to the longest acceptance."""
+    """Wraps transaction so ragged blocks commit row by row in qwen4_exp QSA caches
+    (prepare/finalize roll each rejected tail out); BatchQSAKVCache lacks keys, so mlx-vlm's
+    commit would trim every row to the longest acceptance."""
     qsa = getattr(sys.modules.get("mlx_vlm.models.qwen4_exp.language"), "BatchQSAKVCache", None)
     if qsa is None or hasattr(qsa, "keys"):
         return transaction
@@ -1487,10 +1523,7 @@ def _committed_eval_state(cache):
 
 
 class SpeculativeEngine:
-    """Decodes B rows with the controller's choice each step: a verify round at one width, each
-    row verifying its own proposal and committing its own accepted count, or a window of
-    ordinary decode steps. Rows join and leave only between steps, when every row holds exactly
-    one pending token and the caches hold everything before it."""
+    """Rows join and leave only between steps, each holding one pending token; caches hold the rest."""
 
     def __init__(self, model, controller: DraftController, drafter = None, logprobs: bool = False):
         from mlx_vlm.speculative.common import generation_stream, verify_forward
@@ -1511,6 +1544,12 @@ class SpeculativeEngine:
         self._invariant = (call is _language_call("qwen4_exp") and callable(supports) and supports()
                            and callable(getattr(self.lm, "speculative_verify_logits", None))
                            and getattr(drafter, "features", None) is None)
+        # Inkling 2's grouped expert verify kernels need speculative_verify=True; past DECODE_BLOCK_SIZE that call switches kernels.
+        self._marked_rows = 0
+        if call is _language_call("inkling2"):
+            from mlx_vlm.models.linear import DECODE_BLOCK_SIZE
+
+            self._marked_rows = DECODE_BLOCK_SIZE
         # Families whose verify forward was measured to commit ragged acceptance correctly.
         self._batch_rounds = self._exact or self._invariant or call is _language_call("gemma4")
         if getattr(drafter, "confidences", False):
@@ -1598,6 +1637,8 @@ class SpeculativeEngine:
             state.can_draft = row.draft is not None and row.draft.ready
             state.catch_up = getattr(row.draft, "pending_pairs", 0)
             state.folded_replay = state.catch_up <= self.controller.max_depth + 1
+            prefix = getattr(row.draft, "prefix", None)
+            state.priming = 0 if prefix is None else len(prefix.tokens)
             states.append(state)
         return states
 
@@ -1656,8 +1697,11 @@ class SpeculativeEngine:
         rows = budget.choose()
         draft = self._rows[0].draft
         draft.tree_rows = rows
-        # A block drafted ahead keeps the width it was drafted at; a choice applies from the next block.
-        rows = rows if draft.prefetched_tree is None else draft.prefetched_tree.tokens.size
+        # Only dense budgets vary the draft width between rounds.
+        if isinstance(budget, TreeBudget) and draft.prefetched_tree is not None:
+            width = draft.prefetched_tree.tokens.size
+            if width in budget.tree_costs:
+                rows = width
         if not rows or states[0].remaining == 1:
             return plan
         return replace(plan, tree = rows)
@@ -1687,8 +1731,7 @@ class SpeculativeEngine:
         return _features(self.drafter, out)
 
     def _step(self, inputs: mx.array, ahead: int = 0) -> tuple[mx.array, mx.array | None, mx.array | None]:
-        """Forward one token per row and sample the next; ``ahead`` counts tokens already sampled
-        for each row but not taken yet."""
+        """``ahead`` counts tokens already sampled for each row but not yet taken."""
         out = self.lm(inputs, cache = self.cache, **self._kwargs())
         drawn = [row.draw(row.logprobs(out.logits[i : i + 1, -1], inputs[i], ahead), row.emitted + ahead) for i, row in enumerate(self._rows)]
         scores = mx.concatenate([score for _, score in drawn]) if self.logprobs else None
@@ -1699,13 +1742,17 @@ class SpeculativeEngine:
             out = self.lm(inputs, cache = self.cache, speculative_verify = True, **{"capture_layer_ids": [], **self._kwargs()})
             return out.logits, self._hidden(out), out.gdn_states
         if self._invariant:
+            from .inference import _verify_with_lazy_replay
             if self._mrope:
                 # As a decode step's call would, so the verifier positions each row by its own delta.
                 self.lm._rope_deltas = self._position_kwargs()["rope_deltas"]
-            hidden, _, transaction, logits = self.lm.speculative_verify_logits(inputs, self.cache, lambda logits: logits)
+            hidden, _, transaction, logits = _verify_with_lazy_replay(self.lm, inputs, self.cache, lambda logits: logits)
             return logits, self._hidden(SimpleNamespace(hidden_states = [hidden])), _rows_trimmed(transaction)
         from .inference import verify_block_attention
         with verify_block_attention():
+            if self._marked_rows and inputs.shape[1] <= self._marked_rows:
+                out = self.lm(inputs, cache = self.cache, speculative_verify = True, **self._kwargs())
+                return out.logits, self._hidden(out), out.gdn_states
             out, transaction = self._verify_forward(self.lm, inputs, self.cache, **self._kwargs())
         return out.logits, self._hidden(out), transaction
 
@@ -1771,18 +1818,24 @@ class SpeculativeEngine:
         row, draft = self._rows[0], self._rows[0].draft
         start, work = time.perf_counter(), first_use_work()
         with mx.stream(self._stream):
-            tree = self.drafter.tree(draft, plan.tree)
-            budget = self.drafter.tree_budget
-            if isinstance(budget, SizedTreeBudget):
-                mx.eval(tree.rank, tree.score, tree.block.depth)
-                nodes = sorted(zip(tree.rank.tolist(), tree.score.tolist(), tree.block.depth.tolist()))[1:]
-                rows = budget.size([(math.exp(score), depth) for _, score, depth in nodes])
-                if rows != tree.tokens.size:
-                    tree = tree.regrow(rows)
-                plan = replace(plan, tree = rows)
+            tree = drafted = self.drafter.tree(draft, plan.tree)
+            budget, calibration = self.drafter.tree_budget, self.drafter.tree_calibration
+            sizes, sized = isinstance(budget, SizedTreeBudget), []
+
+            def size():
+                # The verify asks with its first layers submitted, which run while this waits for the lattice.
+                mx.eval(tree.score, tree.block.depth)
+                nodes = zip(tree.score.tolist()[1:], tree.block.depth.tolist()[1:])
+                sized.append(budget.size([(math.exp(score), depth) for score, depth in nodes]))
+                return sized[-1]
             mx.async_eval(tree.tokens)
-        with mx.stream(self._stream), tree_verify(tree.block):
+        with mx.stream(self._stream), tree_verify(tree.block, size if sizes else None):
             logits, hidden, transaction = self._verify(tree.tokens[None])
+        if sizes:
+            if not sized:   # a verify that asked for no size took every row
+                size()
+            tree = tree.first(logits.shape[1])
+            plan = replace(plan, tree = logits.shape[1])
         try:
             with mx.stream(self._stream):
                 target, scores = row.draw(row.logprobs(logits[0]), row.emitted)
@@ -1790,22 +1843,25 @@ class SpeculativeEngine:
             mx.async_eval(target, path, walked, *([] if scores is None else [scores]))
             with mx.stream(self._stream):
                 self.drafter.predraft(draft, mx.take(hidden[0], path, axis = 0), walked[0], target[walked[1]])
-            mx.eval(target, path, walked, tree.rank, *([] if scores is None else [scores]))
-            tokens, count, last = tree.tokens.tolist(), walked[0].item(), walked[1].item()
+            mx.eval(target, path, walked, tree.rank, tree.tokens, *([] if scores is None else [scores]))
+            # Read off the evaluated arrays: indexing one first would be a new op the host then waits on the GPU for.
+            tokens, (count, last) = tree.tokens.tolist(), walked.tolist()
             if tokens[0] != row.pending:
                 raise RuntimeError("a draft tree must start from its row's pending token")
             rows = path.tolist()[: count + 1]
             target = target.tolist()
             row.draft_n += plan.tree - 1
             row.draft_n_accepted += count
-            scores = None if scores is None else [scores[r].item() for r in rows]
+            if scores is not None:
+                scores = scores.tolist()
+                scores = [scores[r] for r in rows]
             taken = row.take([tokens[r] for r in rows[1:]] + [target[last]], scores)
             if taken:
                 with mx.stream(self._stream):
                     self.drafter.push(draft, taken, mx.take(hidden[0], mx.array(rows[: len(taken)], mx.int32), axis = 0))
             with mx.stream(self._stream):
                 self.drafter.prefetch([None if row.finished else draft])
-            tree_commit(transaction, self.cache, rows)
+                tree_commit(transaction, self.cache, rows)
         except BaseException:
             transaction.abort()
             raise
@@ -1818,6 +1874,10 @@ class SpeculativeEngine:
             ranks = tree.rank.tolist()
             first_children = next((i for i in range(1, len(rows)) if rows[i] != rows[i - 1] + 1), len(rows)) - 1
             budget.observe(tree.tokens.size, [ranks[r] for r in rows[1:]], first_children)
+        if calibration is not None:
+            # Off the drafted arrays, whose first rows the verified ones are: a slice would be a new op to wait on.
+            verified = (values.tolist()[: tree.tokens.size] for values in (drafted.block.depth, drafted.parent, drafted.logq))
+            calibration.observe(*verified, rows)
         self.controller.record_round(
             replace(plan, tree = 0, trim = False, split = False, rows = (RowPlan("draft", plan.tree - 1),),
                     controller_depth = self.drafter.trained_depth),
@@ -1881,11 +1941,19 @@ class SpeculativeEngine:
                 self.drafter.settle(self.draft_cache, draft_rows, depth - 1, [0] * len(rows))
             self.round_refusal = f"{type(self.lm).__name__} replaced its cache objects during a verify forward"
             return None
+        early = None
         try:
             with mx.stream(self._stream):
                 drawn = []
                 for i, (row, length) in enumerate(zip(rows, lengths)):
                     drawn.append(row.draw(row.logprobs(logits[i, : length + 1], inputs[i, 1:]), row.emitted))
+            prepare = getattr(self.drafter, "prepare_replay", None)
+            if prepare is not None and depth and len(rows) == 1 and draft_rows[0] is not None and hidden is not None:
+                with mx.stream(self._stream):
+                    count = mx.cumprod((inputs[0, 1 : lengths[0] + 1] == drawn[0][0][:lengths[0]]).astype(mx.int32)).sum()
+                mx.async_eval([array for pair in drawn for array in pair if array is not None] + [count])
+                with mx.stream(self._stream):
+                    early = prepare(draft_rows[0], hidden[0, : lengths[0] + 1], drawn[0][0], count)
             ahead = []
             if depth and getattr(self.drafter, "predraft_rows", 0):
                 with mx.stream(self._stream):
@@ -1898,7 +1966,7 @@ class SpeculativeEngine:
                 with mx.stream(self._stream):
                     ahead = [(i, count) for i, count in ahead if self.drafter.predraft(draft_rows[i], hidden[i], count, drawn[i][0][count])]
             mx.eval([array for pair in drawn for array in pair if array is not None] + ([] if drafts is None else [drafts])
-                    + [count for _, count in ahead])
+                    + [count for _, count in ahead] + ([] if early is None else [early.count]))
             targets = [target.tolist() for target, _ in drawn]
             scores = [None if score is None else score.tolist() for _, score in drawn]
             if depth:
@@ -1927,29 +1995,36 @@ class SpeculativeEngine:
                 taken = row.take(proposal[:count] + [target[count]], scores[i])
                 if row.draft is not None and len(taken) > kept[i]:
                     # A head that kept its accepted draft entries already holds those pairs; record the rest.
-                    self.drafter.push(row.draft, taken[kept[i] :], hidden[i, kept[i] : len(taken)])
+                    with mx.stream(self._stream):
+                        self.drafter.push(row.draft, taken[kept[i] :], hidden[i, kept[i] : len(taken)])
                 emitted.append(taken)
+            if early is not None and not rows[0].finished:
+                early(accepted[0])
             if hasattr(self.drafter, "prefetch"):
                 with mx.stream(self._stream):
                     # The next round's drafts run on the GPU while the host commits this one; a copying row is likely to copy again.
                     self.drafter.prefetch([None if row.finished else draft for row, draft in zip(rows, draft_rows)])
-            try:
-                transaction.validate([count + 1 for count in accepted])
-            except RuntimeError:
-                if len(rows) > 1:
-                    raise
-                # State the transaction has no record of (Inkling's short convolutions): undo, forward the accepted prefix again.
-                transaction.abort()
-                self.lm(inputs[:, : accepted[0] + 1], cache = self.cache, **self._position_kwargs())
-            else:
-                transaction.commit([count + 1 for count in accepted])
-            if len(set(accepted)) > 1:
-                # A ragged commit grows BatchKVCache.left_padding in place, but qwen3_5 memoizes decode pads by that array's identity.
-                for entry in self.cache:
-                    padding = getattr(entry, "left_padding", None)
-                    if isinstance(padding, mx.array) and not hasattr(entry, "metadata_revision"):
-                        entry.left_padding = padding + 0
+            # On the verify's stream: on another, the next verify would wait on a fence for the commit's writes.
+            with mx.stream(self._stream):
+                try:
+                    transaction.validate([count + 1 for count in accepted])
+                except RuntimeError:
+                    if len(rows) > 1:
+                        raise
+                    # State the transaction has no record of (Inkling's short convolutions): undo, forward the accepted prefix again.
+                    transaction.abort()
+                    self.lm(inputs[:, : accepted[0] + 1], cache = self.cache, **self._position_kwargs())
+                else:
+                    transaction.commit([count + 1 for count in accepted])
+                if len(set(accepted)) > 1:
+                    # A ragged commit grows BatchKVCache.left_padding in place, but qwen3_5 memoizes decode pads by that array's identity.
+                    for entry in self.cache:
+                        padding = getattr(entry, "left_padding", None)
+                        if isinstance(padding, mx.array) and not hasattr(entry, "metadata_revision"):
+                            entry.left_padding = padding + 0
         except BaseException:
+            if early is not None:
+                early(None)
             transaction.abort()
             raise
         # A pending replay fold is evaluated by its next verifier.
@@ -1996,11 +2071,8 @@ def _shown_from(processor: Callable, start: int) -> Callable:
 
 
 class SpeculativeDraft:
-    """``draft_model`` for mlx-vlm's ``generate_step`` (with ``draft_kind = draft.draft_kind``): after
-    ``install_speculative_seam`` the reply decodes through the engine. Call ``prepare`` before each
-    generation; mlx-vlm does not pass on the prompt, sampling or logits processors, which must also
-    be given to ``generate_step`` for the first token. The controller persists. ``admit`` instead
-    prefills one row for an engine shared by many."""
+    """Call prepare before each generation and pass prompt, sampling and processors to generate_step
+    (mlx-vlm does not); admit prefills one row for a shared engine."""
 
     def __init__(self, controller: DraftController, drafter = None):
         self.controller = controller
@@ -2090,9 +2162,8 @@ def install_speculative_seam() -> None:
         ar.run_speculative_rounds = _engine_rounds(ar.run_speculative_rounds)
     if getattr(ar.SpeculativePrefill, "unsloth_upstream", None) is None:
         ar.SpeculativePrefill = _prompt_tail_prefill(ar.SpeculativePrefill)
-    gate = getattr(ar, "_chunked_prefill_enabled", None)
-    if callable(gate) and getattr(gate, "unsloth_upstream", None) is None:
-        ar._chunked_prefill_enabled = _copies_chunk_alike(gate)
+    if getattr(ar._chunked_prefill_enabled, "unsloth_upstream", None) is None:
+        ar._chunked_prefill_enabled = _copies_chunk_alike(ar._chunked_prefill_enabled)
 
 
 def _copies_chunk_alike(upstream: Callable) -> Callable:
@@ -2117,8 +2188,7 @@ def _engine_rounds(upstream: Callable) -> Callable:
 
 
 def _prompt_tail_prefill(upstream: type) -> type:
-    # A chunked prefill keeps hidden states only for dflash/eagle3, so an MTP drafter would start from the
-    # prompt's last position alone; keep the drafter's tail of them across chunks instead.
+    # Chunked prefill keeps hidden states only for dflash/eagle3; MTP keeps a prompt tail.
     class SpeculativePrefill(upstream):
         unsloth_upstream = upstream
 
@@ -2147,22 +2217,16 @@ def _prompt_tail_prefill(upstream: type) -> type:
 def speculative_unavailable_reason() -> str | None:
     """Why the installed mlx-vlm cannot run the engine, or None."""
     import importlib
-    import inspect
 
     try:
-        ar = importlib.import_module("mlx_vlm.generate.ar")
-        from mlx_vlm.speculative.cache_state import SpeculativeCacheTransaction
+        importlib.import_module("mlx_vlm.generate.ar")
+        from mlx_vlm.speculative.cache_state import SpeculativeCacheTransaction  # noqa: F401
         from mlx_vlm.speculative.common import generation_stream, verify_forward  # noqa: F401
     except ImportError as exc:
         return f"mlx-vlm lacks the speculative decoding primitives ({exc})"
-    if not callable(getattr(ar, "run_speculative_rounds", None)) or not {"draft_model", "draft_kind"} <= set(inspect.signature(ar.generate_step).parameters):
-        return "mlx-vlm's generate_step does not hand drafters to run_speculative_rounds"
-    if not all(callable(getattr(SpeculativeCacheTransaction, name, None)) for name in ("validate", "commit", "abort")):
-        return "mlx-vlm's speculative cache transaction lacks validate, commit or abort"
     return None
 
 
-# Draft sources for the speculative engine.
 
 
 class DraftRow:
@@ -2197,9 +2261,8 @@ _SHORTLIST_BITS, _SHORTLIST_KEEP, _SHORTLIST_GROUP, _SHORTLIST_CHUNK, _SHORTLIST
 
 
 class _ShortlistHead:
-    """Greedy tokens for drafting without a full pass over the target's output table: a 2-bit copy of its leading columns
-    picks a few candidates and the table's own rows choose among them. A draft is only a proposal, so a pick the
-    full head would not have made costs acceptance, never output."""
+    """Greedy drafting tokens without a full pass over the output table: a 2-bit copy of leading
+    columns shortlists, the table picks among them; a miss costs acceptance, never output."""
 
     def __init__(self, table: nn.Module, columns: int, nbytes: int):
         self.table, self.columns, self.nbytes, self._source, self._scan = table, columns, nbytes, None, None
@@ -2244,21 +2307,28 @@ class _ShortlistHead:
         from .inference import _FIRST_USE_WORK
         _FIRST_USE_WORK[0] += 1
 
-    def __call__(self, hidden: mx.array) -> mx.array:
+    def _candidates(self, hidden: mx.array) -> tuple[mx.array, mx.array]:
         coarse = mx.quantized_matmul(hidden[..., :self.columns], *self._scan, True, _SHORTLIST_GROUP, _SHORTLIST_BITS)
         best = mx.argpartition(-coarse, _SHORTLIST_KEEP, axis = -1)[..., :_SHORTLIST_KEEP]
         rows = self._rows(best.reshape(-1)).reshape(*best.shape, -1)
-        exact = (rows @ hidden[..., None].astype(rows.dtype)).squeeze(-1)
+        return best, (rows @ hidden[..., None].astype(rows.dtype)).squeeze(-1)
+
+    def __call__(self, hidden: mx.array) -> mx.array:
+        best, exact = self._candidates(hidden)
         return mx.take_along_axis(best, mx.argmax(exact, axis = -1, keepdims = True), axis = -1).squeeze(-1)
+
+    def logits(self, hidden: mx.array) -> mx.array:
+        """The table's logits at the candidates and -inf elsewhere, for a head that takes the argmax of its vocabulary head."""
+        best, exact = self._candidates(hidden)
+        dense = mx.full((*best.shape[:-1], self.table.weight.shape[0]), -mx.inf, exact.dtype)
+        return mx.put_along_axis(dense, best, exact, axis = -1)
 
 
 class MTPDrafter:
-    """Drafts greedily with a Qwen-style MTP head, whose KV cache slot ``j`` holds the pair (token ``j + 1``,
-    target hidden ``j``). Plain windows and copy rounds only record pairs; a row replays them just before
-    it drafts, so an unused head costs nothing. The engine joins and splits head caches with the target's."""
+    """Greedy Qwen-style MTP drafter; cache slot ``j`` holds (token ``j + 1``, target hidden ``j``);
+    pairs replay just before a row drafts, so an unused head costs nothing."""
 
-    # Prompt positions a row starts from: more lifts acceptance on long prompts, but priming time and the
-    # hidden states the prefill keeps grow with it.
+    # A longer prompt tail lifts acceptance but grows priming time and prefill hidden states.
     prompt_tail = 4096
 
     def __init__(self, model: nn.Module, target: nn.Module, max_lag: int = 128):
@@ -2379,8 +2449,7 @@ class MTPDrafter:
         return mx.concatenate(drafts, axis = 1)
 
     def settle(self, cache: list, rows: Sequence[DraftRow | None], appended: int, keep: Sequence[int]) -> list[int]:
-        """Drop every entry the round's drafting appended, accepted or not: each paired a draft with the head's own
-        output instead of the target hidden, so accepted drafts are recorded again from the verify forward."""
+        """Drops every drafting entry; accepted drafts are re-recorded by the verify forward."""
         if appended:
             for entry in cache:
                 entry.trim(appended)
@@ -2403,8 +2472,7 @@ class AssistantRow:
 
 
 class AssistantDrafter:
-    """Drafts greedily with a Gemma 4 assistant, which keeps no cache of its own and attends to the
-    target's last full- and sliding-attention KV, read from the engine's caches at draft time."""
+    """Greedy Gemma 4 assistant: no cache, reads target's last full/sliding KV at draft time."""
 
     reads_target_kv = True
 
@@ -2491,21 +2559,29 @@ class HeadRow:
 
 
 class HeadDrafter:
-    """Drafts with any other native MTP head, one reply at a time, through the head's own methods:
-    ``accept_verified_tokens`` replays (token, target hidden) pairs and, with nothing accepted, undoes a
-    draft. Heads keep that state on the module, so each reply drafts with its own shallow copy."""
+    """Heads keep draft state on the module, so each reply drafts with its own shallow copy."""
+
+    # Greedy heads may take their tokens from the target table's shortlist (`_ShortlistHead`) instead of a full pass.
+    shortlist_head = False
 
     def __init__(self, model: nn.Module, target: nn.Module, max_lag: int = 128, prompt_tail: int | None = None):
         self.model = model
         self.target = target
         self.max_lag, self.prompt_tail = max_lag, prompt_tail or max_lag
+        self._shortlist = _ShortlistHead.of(getattr(target, "language_model", target)) if self.shortlist_head else None
 
     def new_cache(self) -> list:
         return []
 
+    def _reset(self, head: nn.Module) -> None:
+        head.reset(self.target)
+        if self._shortlist is not None:
+            self._shortlist.prepare()
+            head._lm_head_fn = self._shortlist.logits
+
     def start(self, prompt: Sequence[int], hidden: mx.array | None, pending: int) -> tuple[HeadRow, list]:
         head = copy.copy(self.model)
-        head.reset(self.target)
+        self._reset(head)
         row = HeadRow(head)
         if hidden is not None:
             count = min(int(hidden.shape[1]), len(prompt))
@@ -2570,6 +2646,160 @@ class HeadDrafter:
         return [0] * len(rows)
 
 
+_HEAD_REPLAY_SHARED = {
+    "mlx_vlm.models.qwen4_exp.language": {"QSAKVCache.clear_index_blocks": "9beee61ae16211c8"},
+    "mlx_vlm.speculative.drafters.qwen4_exp_mtp.qwen4_exp_mtp": {
+        "Qwen4ExpMTPDraftModel._forward_hidden": "cef4894d36046e68", "Qwen4ExpMTPDraftModel.fuse_inputs": "37eced1c4e52a595"},
+    "mlx_vlm.models.cache": {"KVCache.trim": "8c4d89141d5ceded"}}
+# mlx-vlm 0.8.0 moved the rejected-draft trim into `_prepare_verified_cache`.
+_HEAD_REPLAY_CONTRACTS = tuple({**_HEAD_REPLAY_SHARED, "mlx_vlm.speculative.drafters.mtp_base": base} for base in (
+    {"AutoregressiveMTPDraftModel.accept_verified_tokens": "c030ed38f8f3254c"},
+    {"AutoregressiveMTPDraftModel.accept_verified_tokens": "dc3fa29bf70930e9",
+     "AutoregressiveMTPDraftModel._prepare_verified_cache": "f23c30aaf64dade4"}))
+
+
+def _head_replay_matches(row, replay):
+    if (replay is None or replay[0] != tuple(row.tokens) or len(replay[1]) != len(row.hidden)
+            or any(a is not b for a, b in zip(replay[1], row.hidden))):
+        return False
+    if len(replay) == 3:
+        return True
+    from .inference import _bindings_intact
+
+    original, cache, generation, bindings, native = replay[3]
+    return (row.head is original and original._cache is cache and original._draft_round == generation
+            and _bindings_intact(bindings) and getattr(original.accept_verified_tokens, "__func__", None) is native)
+
+
+class _Qwen4HeadDrafter(HeadDrafter):
+    shortlist_head = True
+
+    def prepare_replay(self, row, hidden, tokens, count):
+        """Queue a private native replay; resolve with host acceptance, or None to discard it."""
+        from .inference import _ast_fingerprint, _bindings_intact, _first_resolved, _QSA_TRIM_HELD
+        from mlx_vlm.speculative.drafters.mtp_base import AutoregressiveMTPDraftModel
+        from mlx_vlm.models.qwen4_exp.language import QSAKVCache
+
+        bindings = getattr(self, "_replay_bindings", None)
+        if bindings is None or not _bindings_intact(bindings):
+            bindings = _first_resolved(_HEAD_REPLAY_CONTRACTS)
+            trim, kept = QSAKVCache.trim, []
+            native_trim = trim
+            for cls, native_trim_fn, route in _QSA_TRIM_HELD[1] if _QSA_TRIM_HELD else ():
+                if cls is QSAKVCache and trim is route:
+                    native_trim = native_trim_fn
+                    kept = inspect.getclosurevars(route).nonlocals["bindings"]
+                    break
+            try:
+                pinned = not hasattr(native_trim, "__wrapped__") and _ast_fingerprint(native_trim) == "408373696f053090"
+            except (OSError, TypeError, SyntaxError, AttributeError):
+                pinned = False
+            if bindings is not None and pinned:
+                bindings += [(vars(QSAKVCache), "trim", trim), *kept]
+            else:
+                bindings = None
+            self._replay_bindings, self._replay_verdicts = bindings, {}
+        native = AutoregressiveMTPDraftModel.accept_verified_tokens
+        original, width = row.head, tokens.size
+        if (os.environ.get("UNSLOTH_MLX_EARLY_REPLAY") == "0" or bindings is None or row.tokens or row.hidden
+                or row.drafted is None or original.training or not 1 < width <= 4 or width >= self.max_lag
+                or hidden.ndim not in (2, 3) or hidden.shape[0] != width or tokens.ndim != 1 or count.size != 1
+                or not isinstance(original._next_position, int) or not original._cache
+                or any(type(entry) is not QSAKVCache for entry in original._cache)
+                or getattr(original.accept_verified_tokens, "__func__", None) is not native):
+            return None
+        cache, generation = original._cache, original._draft_round
+        head = copy.copy(original)
+        head._cache = copy.deepcopy(cache)
+        head.accept_verified_tokens(hidden[None], row.drafted, 0, [], None, greedy = True)
+        streams = head.fc_hidden
+
+        def kept_streams(x):
+            # 4 tokens' hc_count stream rows take another matmul kernel than 2 or 3 do: the rows a partial acceptance keeps get their own call.
+            full = streams(x)
+            return mx.where(count == width - 1, full, mx.concatenate([streams(x[:, : width - 1]), full[:, width - 1 :]], axis = 1))
+
+        if width > 2:
+            head.fc_hidden = kept_streams
+        try:
+            logits, replayed = head._forward_tokens(tokens[None].astype(mx.int32), mx.concatenate([hidden])[None], mx.int32)
+        finally:
+            head.fc_hidden = streams
+        head._set_seed_from_hidden(mx.take(logits, count.reshape(1), axis = 1), None, True)
+        head._seed_hidden = mx.take(replayed, count.reshape(1), axis = 1)
+        mx.async_eval(head.draft_eval_state())
+        published = None
+
+        def resolve(accepted):
+            nonlocal published
+            if accepted is None:
+                if published is not None and getattr(row, "replay", None) is published:
+                    row.replay = None
+                return False
+            if (count.item() != accepted or len(row.tokens) != accepted + 1
+                    or row.head is not original or original._cache is not cache or original._draft_round != generation
+                    or not _bindings_intact(bindings) or getattr(original.accept_verified_tokens, "__func__", None) is not native):
+                return False
+            if excess := width - 1 - accepted:
+                # A single pair replays natively as a one-row decode step, on other kernels and indexer paths.
+                if not accepted:
+                    return False
+                for entry in head._cache:
+                    entry.trim(excess)
+                head._next_position -= excess
+                if not self._replay_exact(row, head, (width, accepted)):
+                    return False
+            published = row.replay = tuple(row.tokens), tuple(row.hidden), head, (original, cache, generation, bindings, native)
+            return True
+
+        resolve.count = count
+        return resolve
+
+    def _replay_exact(self, row, head, key):
+        verdicts = self._replay_verdicts
+        if key not in verdicts:
+            native = HeadRow(copy.copy(row.head))
+            native.head._cache = copy.deepcopy(row.head._cache)
+            native.tokens, native.hidden = list(row.tokens), list(row.hidden)
+            super().catch_up([], [native])
+            leaves = lambda h: [h._next_position, *(x for _, x in tree_flatten(h.draft_eval_state()))]
+            verdicts[key] = all(type(x) is type(y) and (x == y if not isinstance(x, mx.array) else x.dtype == y.dtype and x.shape == y.shape
+                                                        and mx.array_equal(x.view(mx.uint8), y.view(mx.uint8)).item())
+                                for x, y in zip(leaves(native.head), leaves(head)))
+        return verdicts[key]
+
+    def prefetch(self, rows: Sequence[HeadRow | None]) -> None:
+        for row in rows:
+            if row is None or not row.tokens:
+                continue
+            replay = getattr(row, "replay", None)
+            if replay is not None and len(replay) == 4 and _head_replay_matches(row, replay):
+                continue
+            head = copy.copy(row.head)
+            head._cache = copy.deepcopy(row.head._cache)
+            ahead = HeadRow(head)
+            tokens, hidden = tuple(row.tokens), tuple(row.hidden)
+            ahead.tokens, ahead.hidden = list(tokens), list(hidden)
+            super().catch_up([], [ahead])
+            row.replay = tokens, hidden, ahead.head
+
+    def catch_up(self, cache: list, rows: Sequence[HeadRow | None]) -> int:
+        replayed = 0
+        for row in rows:
+            if row is None:
+                continue
+            replay = getattr(row, "replay", None)
+            row.replay = None
+            # A copy/plain round may append pairs: preserve the native replay's original batch and dispatch.
+            if _head_replay_matches(row, replay):
+                row.head = replay[2]
+                replayed += len(row.tokens)
+                row.tokens, row.hidden = [], []
+            else:
+                replayed += super().catch_up(cache, [row])
+        return replayed
+
+
 class Eagle3Drafter(HeadDrafter):
     """Drafts with an EAGLE-3 drafter, whose lifecycle is a head's, from the target layers it was trained on."""
 
@@ -2610,6 +2840,8 @@ class ContextRow:
         self.predrafted: list | None = None
         self.requested_depth = 0
         self.empty_context: mx.array | None = None
+        # The head blocks this reply's drafts shortlist from, where the drafter keeps them.
+        self.scan = None
 
     @property
     def ready(self) -> bool:
@@ -2617,9 +2849,8 @@ class ContextRow:
 
 
 class ContextDrafter:
-    """Drafts with a DFlash-family drafter (DFlash, DFlash2, DSpark): a block reads the target features of the
-    committed tokens as context and caches only that context, so a rejected draft leaves nothing to undo.
-    Each row drafts alone with its own caches, whose scalar offsets cannot be batched."""
+    """DFlash-family drafter (DFlash, DFlash2, DSpark): blocks cache only committed target features,
+    so a rejected draft needs no undo; rows draft alone (scalar offsets can't batch)."""
 
     kind = "dflash"
     context_rows = None
@@ -2647,8 +2878,7 @@ class ContextDrafter:
         attentions = [layer.self_attn for layer in model.layers] if self.predraft_rows else []
         if attentions and all(a.is_sliding for a in attentions):
             self.context_rows = max(a.sliding_window - 1 for a in attentions)
-        # DFlash2's selector reports each drafted position's probability, from which the controller trims a round.
-        # Fast Verify's dense rounds verify whole tiles or trees instead.
+        # Trims rounds by DFlash2 selector probability; dense Fast Verify verifies tiles/trees.
         enabled = not self.fast_verify or any(hasattr(module, "switch_mlp") for _, module in target.named_modules())
         self._selector = getattr(model, "candidate_selector", None) if enabled else None
         if self._selector is not None:
@@ -2663,6 +2893,7 @@ class ContextDrafter:
         self.tree_budget: TreeBudget | SizedTreeBudget | None = None
         self.tree_widths: tuple[int, ...] = ()
         self.sized_trees = False
+        self.tree_calibration: TreeCalibration | None = None
 
     @property
     def config(self):
@@ -2680,10 +2911,14 @@ class ContextDrafter:
         if hidden is None:
             return None, []
         row = ContextRow(self.model.make_cache())
+        if (head_scan := getattr(self._draft, "head_scan", None)) is not None:
+            row.scan = head_scan(prompt)
         self.push(row, [pending], hidden[0])
         return row, []
 
     def push(self, row: ContextRow, tokens: Sequence[int], hidden: mx.array) -> None:
+        if row.scan is not None:
+            row.scan.note(tokens)
         if row.predrafted is not None:
             # The predrafted block read exactly these tokens' rows; they join the context it drafted from.
             for entry in row.predrafted:
@@ -2708,11 +2943,11 @@ class ContextDrafter:
         self._block(row, 1)
         return row.cache
 
-    def _drafted(self, *args) -> tuple[mx.array, mx.array | None]:
+    def _drafted(self, *args, scan = None) -> tuple[mx.array, mx.array | None]:
         if self._selector is not None:
             # A draft whose walk leaves none (a native select) must not read an earlier draft's.
             self._selector.__dict__.pop("_unsloth_confidence", None)
-        block = self._draft(*args, lambda logits: mx.argmax(logits, axis = -1), mx.int32)
+        block = self._draft(*args, lambda logits: mx.argmax(logits, axis = -1), mx.int32, **({} if scan is None else {"scan": scan}))
         return block, None if self._selector is None else self._selector.__dict__.pop("_unsloth_confidence", None)
 
     def _context(self, row: ContextRow) -> mx.array:
@@ -2732,23 +2967,27 @@ class ContextDrafter:
         return row.empty_context
 
     def _block(self, row: ContextRow, depth: int) -> mx.array:
-        block, row.prefetched_confidence = self._drafted(row.pending, self._context(row), row.cache, depth + 1)
+        block, row.prefetched_confidence = self._drafted(row.pending, self._context(row), row.cache, depth + 1, scan = row.scan)
         return block
 
     def tree(self, row: ContextRow, rows: int):
-        """The next `DraftTree` of about ``rows`` rows: one already drafted ahead, whichever width it was drafted at."""
+        """Reuse a tree drafted ahead at the scheduled width."""
         tree, row.prefetched_tree = row.prefetched_tree, None
         row.prefetched = row.prefetched_confidence = None
-        return self._tree(row.pending, self._context(row), row.cache, rows) if tree is None else tree
+        if tree is not None and tree.tokens.size == rows:
+            return tree
+        return self._tree(row.pending, self._context(row), row.cache, rows, row.scan)
 
-    def _tree(self, anchor, context: mx.array, cache: list, rows: int):
+    def _tree(self, anchor, context: mx.array, cache: list, rows: int, scan = None):
         # Rows within the trained block read its lattice, which accepts a little more than a deeper block's first rows.
         depth = self.trained_depth if rows <= self.trained_depth + 1 else self.extended_depth
-        return self._draft.tree(anchor, context, cache, depth + 1, rows)
+        # A sized round verifies the first rows of its tree, so its rows go out in the order they were taken.
+        calibration = self.tree_calibration
+        return self._draft.tree(anchor, context, cache, depth + 1, rows, scan, self.sized_trees,
+                                None if calibration is None else calibration.parameters)
 
     def extension_serves(self, row: ContextRow, depth: int) -> bool:
-        """Whether a block of ``depth`` drafts for ``row`` now runs on the sparse producer, the only one deeper rounds are
-        admitted for, under Fast Verify, whose verify cost model they rely on."""
+        """Deeper blocks run only on the sparse producer, under Fast Verify's cost model."""
         from .inference import _SparseDrafter
 
         return (self.fast_verify and isinstance(self._draft, _SparseDrafter)
@@ -2762,7 +3001,7 @@ class ContextDrafter:
         ``draft`` reads it unless a ``push`` comes first."""
         for row in rows:
             if row is not None and row.features and row.tree_rows:
-                row.prefetched_tree = self._tree(row.pending, self._context(row), row.cache, row.tree_rows)
+                row.prefetched_tree = self._tree(row.pending, self._context(row), row.cache, row.tree_rows, row.scan)
                 mx.async_eval(row.prefetched_tree.tokens)
             elif row is not None and row.features:
                 depth = self._prepared_depth(row)
@@ -2770,9 +3009,8 @@ class ContextDrafter:
                 mx.async_eval(row.prefetched)
 
     def predraft(self, row: ContextRow, hidden: mx.array, accepted: mx.array, anchor: mx.array) -> bool:
-        """Prepare ``row``'s next block before its round's acceptance reaches the host: ``hidden`` holds
-        the round's verified rows, of which the round takes the first ``accepted + 1`` (a device scalar), and ``anchor``
-        is the token after them. The next ``push`` appends those rows' context; ``discard`` drops the block instead."""
+        """Prepares the next block before acceptance reaches the host, from the first ``accepted +
+        1`` (device scalar) rows; ``push`` appends their context, ``discard`` drops it."""
         if row.features or row.prefetched is not None or row.prefetched_tree is not None or not 0 < hidden.shape[0] <= self.predraft_rows:
             return False
         from .inference import PredraftCache
@@ -2782,10 +3020,10 @@ class ContextDrafter:
         depth = self._prepared_depth(row)
         row.empty_context = mx.zeros((1, 0, hidden.shape[-1]), hidden.dtype)
         if row.tree_rows:
-            row.prefetched_tree = self._tree(anchor.reshape(1), hidden[None], row.predrafted, row.tree_rows)
+            row.prefetched_tree = self._tree(anchor.reshape(1), hidden[None], row.predrafted, row.tree_rows, row.scan)
             mx.async_eval(row.prefetched_tree.tokens)
             return True
-        block, row.prefetched_confidence = self._drafted(anchor.reshape(1), hidden[None], row.predrafted, depth + 1)
+        block, row.prefetched_confidence = self._drafted(anchor.reshape(1), hidden[None], row.predrafted, depth + 1, scan = row.scan)
         row.prefetched = block.reshape(1, depth)
         mx.async_eval(row.prefetched)
         return True
@@ -2847,8 +3085,8 @@ def _built(wrapper, model: nn.Module, target: nn.Module, *, lazy: bool = False, 
     # Counted before the wrapper binds the target (a bound DFlash drafter holds its embedding and head); ``lazy``
     # factories evaluate nothing mlx-vlm's loader leaves lazy (it converts ModelOpt/compressed-tensors exports eagerly).
     weight_bytes = sum(value.nbytes for _, value in tree_flatten(model.parameters()))
-    from .inference import (fused_drafter_layers, fused_drafter_ops, lane_drafter_head, lane_drafter_projections, sparse_drafter,
-                            submitted_drafter_layers)
+    from .inference import (fused_drafter_layers, fused_drafter_ops, lane_drafter_head, lane_drafter_projections, markov_tree_drafter,
+                            sparse_drafter, submitted_drafter_layers)
 
     fused_drafter_ops(model)
     fused_drafter_layers(model)
@@ -2859,8 +3097,8 @@ def _built(wrapper, model: nn.Module, target: nn.Module, *, lazy: bool = False, 
     language = getattr(target, "language_model", target)
     lane_drafter_head(model, getattr(target, "lm_head", None) or getattr(language, "lm_head", None))
     if isinstance(drafter, ContextDrafter):
-        drafter._draft = sparse_drafter(model, target, drafter._draft)
-        from .inference import _SparseDrafter, _VERIFY_GDN_MAX_ROWS, fast_verify_covers, lane_tile_rows
+        drafter._draft = markov_tree_drafter(model, sparse_drafter(model, target, drafter._draft))
+        from .inference import _MarkovTreeDrafter, _SparseDrafter, _VERIFY_GDN_MAX_ROWS, fast_verify_covers, lane_tile_rows
 
         if (isinstance(drafter._draft, _SparseDrafter) and fast_verify_covers(target)
                 and drafter.predraft_rows >= _VERIFY_GDN_MAX_ROWS):
@@ -2878,6 +3116,10 @@ def _built(wrapper, model: nn.Module, target: nn.Module, *, lazy: bool = False, 
             else:
                 drafter.sized_trees = True
                 drafter.tree_widths = tuple(range(_MIN_SIZED_TREE, drafter.trained_depth + 2))
+        if (isinstance(drafter._draft, _MarkovTreeDrafter) and fast_verify_covers(target)
+                and not any(hasattr(module, "switch_mlp") for _, module in target.named_modules())):
+            # The block's width verifies at the chain's cost; wider trees cross the next row tile and cost more than they gain.
+            drafter.tree_widths = (drafter.trained_depth + 1,)
         if not lazy and fast_verify_covers(target):
             language.__dict__["_unsloth_warm_drafter"] = weakref.ref(drafter)  # for `warm_speculative_rounds`
     drafter.weight_bytes = weight_bytes + getattr(getattr(drafter, "_shortlist", None), "nbytes", 0)
@@ -2891,12 +3133,19 @@ _MIN_SIZED_TREE = 3   # two rows cannot fork, and the fused verify block starts 
 
 def _warm_trees(engine: SpeculativeEngine, drafter: ContextDrafter) -> None:
     """Admit draft trees where their rows match their paths' chains here, and time a cycle at each width they may verify."""
-    from .inference import _unless_failed_buffer, tree_verify_matches
+    from .inference import _LANE_LOW_ROWS, _unless_failed_buffer, tree_verify_matches
 
+    drafter.tree_budget = None
     if not drafter.tree_widths or not engine.lm.__dict__.get("_unsloth_tree_verify") or not tree_verify_matches(engine):
         return
+    widths = drafter.tree_widths
+    if vars(engine.lm).get("_unsloth_pathsum_verify"):
+        widths = tuple(n for n in widths if n == 4 or n <= _LANE_LOW_ROWS or tree_verify_matches(engine, n))
+        if not widths:
+            return
     row = engine._rows[0]
-    drafter.tree_budget = None   # A sized budget from an earlier warm-up would resize the widths timed here.
+    depths = max(widths) - 1
+    drafter.tree_calibration = TreeCalibration(depths)   # the rounds timed here compile the kernel replies grow trees on
 
     def cycles(plan: RoundPlan) -> float:
         seconds = []
@@ -2908,16 +3157,26 @@ def _warm_trees(engine: SpeculativeEngine, drafter: ContextDrafter) -> None:
             seconds.append(time.perf_counter() - start)
         return min(seconds[2:])
 
+    plan = lambda n: RoundPlan("round", rows = (RowPlan("draft", n - 1),), tree = n)
+    if drafter.sized_trees:
+        drafter.tree_budget = pinned = SizedTreeBudget(dict.fromkeys(widths, 1.0))
+
+    def timed(n: int) -> float:
+        if not drafter.sized_trees:
+            return cycles(plan(n))
+        # As a reply's round: the widest tree drafted, its first rows verified.
+        pinned.pinned = n
+        return cycles(plan(max(widths)))
+
     try:
-        plan = lambda n: RoundPlan("round", rows = (RowPlan("draft", n - 1),), tree = n)
-        trees = {n: cycles(plan(n)) for n in drafter.tree_widths}
-        cycles(plan(drafter.tree_widths[0]))   # A narrower tree folding a wider one's rows is a check of its own.
+        trees = {n: timed(n) for n in widths}
+        timed(widths[0])   # A narrower tree folding a wider one's rows is a check of its own.
     except RuntimeError as error:   # A width whose fused verify block was refused has no tree.
         _unless_failed_buffer(error)
         return
     finally:
-        row.draft.tree_rows = 0
-    trained = drafter.trained_depth
+        row.draft.tree_rows, drafter.tree_budget = 0, None
+    trained, drafter.tree_calibration = drafter.trained_depth, TreeCalibration(depths)
     if drafter.sized_trees:
         drafter.tree_budget = SizedTreeBudget(trees)
         return
@@ -2926,9 +3185,7 @@ def _warm_trees(engine: SpeculativeEngine, drafter: ContextDrafter) -> None:
 
 
 def warm_speculative_rounds(model) -> None:
-    """Run one round at every verify width a reply can reach, so their first-use work stays out of replies: draft rounds
-    at each depth (deepened where the sparse producer serves it), then timed copy rounds from the trained block's width
-    up, which replies price copies on. A deepening drafter reporting confidences then has its deepened cycles timed."""
+    """Runs one round at every verify width a reply can reach, so first-use work stays out of replies."""
     from .inference import fast_verify_enabled
 
     reference = vars(getattr(model, "language_model", model)).get("_unsloth_warm_drafter")
@@ -2996,6 +3253,7 @@ def _head_drafter(model: nn.Module, target: nn.Module, **kwargs) -> MTPDrafter |
     if type(model) is getattr(sys.modules.get("mlx_vlm.speculative.drafters.qwen4_exp_mtp"), "Qwen4ExpMTPDraftModel", None):
         # On a long prompt, qwen4_exp's head accepts more from the same tail as Qwen3.5's head.
         kwargs.setdefault("prompt_tail", MTPDrafter.prompt_tail)
+        return _built(_Qwen4HeadDrafter, model, target, **kwargs)
     return _built(HeadDrafter, model, target, **kwargs)
 
 
@@ -3054,10 +3312,9 @@ def _omlx_nextn_key(key: str, text_config: dict) -> str | None:
 
 
 def _native_mtp_head(path: Path) -> tuple | None:
-    """``(splitter, source_config, text_config, rename, [(file, keys)])`` for a checkpoint's own MTP head, or None. The head
-    is the splitter's own layout, at the top level or under one ``model.``/``language_model.`` wrapper, where MLX
-    conversions of vision-language checkpoints keep it (``language_model.mtp.*``), or the layout omlx converts nextn layers
-    to (``_omlx_nextn_key``), already sanitized; ``rename`` maps a stored key to the splitter's layout."""
+    """Returns (splitter, source_config, text_config, rename, [(file, keys)]) or None; head sits at
+    top level or under a model. or language_model. wrapper (VLM MLX keeps language_model.mtp.*),
+    or in omlx nextn layout (_omlx_nextn_key, already sanitized); rename maps stored keys."""
     from mlx_vlm.speculative.drafters.mtp_split import get_mtp_splitter
 
     try:
@@ -3142,9 +3399,8 @@ def _merged_assistant_drafter(path: Path, target: nn.Module, *, lazy: bool, fast
 
 
 def native_mtp_drafter(model_path: str | Path, target: nn.Module, *, lazy: bool = False, fast_verify: bool | None = None, **kwargs) -> MTPDrafter | HeadDrafter | ContextDrafter | AssistantDrafter | None:
-    """A drafter for the target's own MTP head, built in memory from only the MTP tensors of its
-    checkpoint as mlx-vlm's MTP splitter would write it, or from a Gemma 4 assistant merged into it
-    (``_merged_assistant``); None when the checkpoint has neither. ``fast_verify`` as in `companion_drafter`."""
+    """Drafter for the target's own MTP head, or a Gemma 4 assistant merged into it; None when the
+    checkpoint has neither."""
     from mlx_vlm.fp8 import transform_fp8_weights
     from mlx_vlm.speculative.drafters.mtp_split import _is_mlx_safetensors
 

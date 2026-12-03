@@ -52,6 +52,22 @@ def _ptxas_fuses_rn_mul_add():
     return torch.cuda.get_device_capability()[0] >= 10 and version < (3, 7)
 
 
+def _max_fp32_bit_distance(out, ref, step = 1 << 24):
+    """Max bit distance in int64: int32 would wrap a sign flip (2**31) to a negative value."""
+    a, b = out.reshape(-1).view(torch.int32), ref.reshape(-1).view(torch.int32)
+    worst = 0
+    for i in range(0, a.numel(), step):
+        worst = max(worst, (a[i : i + step].long() - b[i : i + step].long()).abs().max().item())
+    return worst
+
+
+def test_fp32_bit_distance_rejects_a_sign_flip():
+    ref = torch.tensor([0.125, -0.25, 1.0, -2.0])
+    assert _max_fp32_bit_distance(-ref, ref) >= 2**31 - 1
+    assert _max_fp32_bit_distance(torch.nextafter(ref, ref + 1), ref) == 1
+    assert _max_fp32_bit_distance(ref, ref, step = 3) == 0
+
+
 @cuda
 @pytest.mark.parametrize("shape", [(8, 64, 128), (3, 5, 64), (128, 1408, 2816), (2, 100 * 64)])
 @pytest.mark.parametrize("nested", [True, False])
@@ -61,8 +77,7 @@ def test_nf4_dequant_matches_bitsandbytes_bitwise(shape, nested, dtype):
     numel = 1
     for s in shape:
         numel *= s
-    # Peak is the weight, or the 4-bit bytes plus both decodes and the bitsandbytes workspace; the largest shape needs
-    # ~5.5 GB fp32, so it skips only on a short card (e.g. a shared 15 GB T4) and never shrinks.
+    # Largest shape needs ~5.5 GB fp32: skip only on a short card (15 GB T4), never shrink.
     need = numel * dtype.itemsize * 2 + numel // 2 + (512 << 20)
     free = torch.cuda.mem_get_info()[0]
     if free < need:
@@ -86,8 +101,8 @@ def test_nf4_dequant_matches_bitsandbytes_bitwise(shape, nested, dtype):
         )
         assert worst <= bound
     elif dtype == torch.float32 and nested and _ptxas_fuses_rn_mul_add():
-        # code2 * absmax2 + offset fused: at most 2 fp32 ulp (same sign, so the int32 views subtract as ulps)
-        assert (out.view(torch.int32) - ref.view(torch.int32)).abs().max().item() <= 2
+        # code2 * absmax2 + offset fused: at most 2 fp32 ulp
+        assert _max_fp32_bit_distance(out, ref) <= 2
     else:
         assert torch.equal(out, ref)
 

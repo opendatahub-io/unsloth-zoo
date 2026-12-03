@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Exact full-selection skip for sparse-attention indexers (temporary_patches/sparse_attention.py): below the budget
-logits and every gradient match upstream bit for bit; above it the reference indexer runs; decoding past the budget
-reproduces upstream tokens, logits and indexer cache."""
+"""Sparse indexer skip: bit-exact vs upstream below budget; reference runs above; decode tokens match."""
 
 import importlib.util
 
@@ -29,6 +27,17 @@ import unsloth_zoo.temporary_patches.sparse_attention as sparse_attention
 # The consolidated CUDA spoof makes is_available() True on CPU-only runners.
 _REAL_CUDA = torch.cuda.is_available() and not getattr(torch.cuda, "_unsloth_consolidated_spoof", False)
 DEVICES = ["cpu"] + (["cuda"] if _REAL_CUDA else [])
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _eager_masks_and_few_threads():
+    # Eager masks (skip the cold Inductor build) and capped threads; bitwise checks stay within one thread setting.
+    import torch._dynamo
+    threads = torch.get_num_threads()
+    torch.set_num_threads(min(threads, 4))
+    with torch._dynamo.config.patch(disable=True):
+        yield
+    torch.set_num_threads(threads)
 
 
 def _has(model_type):
@@ -190,7 +199,6 @@ def test_padded_and_packed_batches_are_exact(family, layout, device, monkeypatch
     attention_mask = torch.ones_like(input_ids)
     position_ids = None
     if layout == "packed_positions":
-        # Two documents per row, positions restarting at the boundary (no padding mask).
         attention_mask = None
         split = short_len // 2
         position_ids = torch.cat(

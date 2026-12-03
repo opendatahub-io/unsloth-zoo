@@ -31,7 +31,7 @@ import re
 import struct
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -61,6 +61,47 @@ _DTYPES = {
     "U8": (np.uint8, mx.uint8),
     "I32": (np.int32, mx.int32),
 }
+_TRANSPORT = {np.dtype(np.uint16): mx.uint16, np.dtype(np.float16): mx.float16, np.dtype(np.float32): mx.float32,
+              np.dtype(np.uint32): mx.uint32, np.dtype(np.uint8): mx.uint8, np.dtype(np.int32): mx.int32}
+# A forward that lists its fills here gets a lookup of at most this many rows staged instead of read at once, and
+# lists in `held` the submissions it defers until they are read.
+STAGED_FILLS = threading.local()
+_STAGED_ROWS = 64
+_STAGING = threading.local()
+
+
+def _staged_ids(x):
+    ids = x.astype(mx.int64)
+    ids = ids.reshape(-1)
+    # Evaluate IDs during the forward build; read_staged fills row buffers before submitting their consumers.
+    mx.async_eval(ids)
+    return ids
+
+
+def read_staged():
+    """Fill staged rows, submit what it held; call before host reads, as rows may be unfilled."""
+    fills = getattr(STAGED_FILLS, "fills", None)
+    if not fills:
+        return
+    held, STAGED_FILLS.fills, STAGED_FILLS.held = getattr(STAGED_FILLS, "held", None), None, None
+    try:
+        for fill in fills:
+            fill()
+    except BaseException:
+        for fill in fills:
+            fill.abandon()
+        raise
+    # Start PLE while the host encodes the held layers that consume it.
+    if held:
+        ready = []
+        for fill in fills:
+            output = getattr(fill, "ready", None)
+            if output is not None:
+                ready.append(output)
+        if ready:
+            mx.async_eval(*ready)
+    for arrays in held or ():
+        mx.async_eval(*arrays)
 
 _READ_THREADS = 16
 # Below this many reads a pool round trip costs more than it overlaps.
@@ -97,7 +138,12 @@ def read_ranges(jobs):
         run(jobs)
         return
     parts = min(_READ_THREADS, len(jobs))
-    list(_reader_pool().map(run, [jobs[i::parts] for i in range(parts)]))
+    pool = _reader_pool()
+    futures = [pool.submit(run, jobs[i::parts]) for i in range(parts)]
+    # Every worker is done with the views before a failure is raised: their caller may then reuse them.
+    wait(futures)
+    for future in futures:
+        future.result()
 
 
 class CheckpointTensors:
@@ -192,7 +238,13 @@ class _Field:
         return self.fd, self.offset + index * self.row_bytes
 
     def to_mx(self, buffer):
-        array = mx.array(buffer.view(self.transport).reshape(-1, *self.shape))
+        return self._typed(mx.array(buffer.view(self.transport).reshape(-1, *self.shape)))
+
+    def staged(self, rows):
+        """What ``to_mx`` makes of the bytes ``rows`` (one uint8 row per table row) will hold, read lazily."""
+        return self._typed(rows.view(_TRANSPORT[np.dtype(self.transport)]).reshape(-1, *self.shape))
+
+    def _typed(self, array):
         if array.dtype != self.dtype:
             array = array.view(self.dtype)  # bf16 travels as uint16
         return array if self.cast is None else array.astype(self.cast)
@@ -215,6 +267,13 @@ def _in_core(mapped, rows, row_bytes):
             _mincore = False
     if not _mincore or not rows.size:
         return np.ones(rows.size, dtype = bool)
+    if rows.size == 1:  # the sampled rows: numpy's per-call overhead would dominate
+        start = mapped.ctypes.data + int(rows[0]) * row_bytes
+        first = start // mmap.PAGESIZE * mmap.PAGESIZE
+        pages = (ctypes.c_uint8 * ((start + row_bytes - 1 - first) // mmap.PAGESIZE + 1))()
+        if _mincore(first, len(pages) * mmap.PAGESIZE, pages) != 0:
+            return np.ones(1, dtype = bool)
+        return np.array([all(page & 1 for page in pages)])
     start = mapped.ctypes.data + rows * row_bytes
     end = start + row_bytes - 1
     first = int(start.min()) // mmap.PAGESIZE * mmap.PAGESIZE
@@ -258,12 +317,20 @@ class _RowTable:
         return rows * sum(field.row_bytes for field in self.fields)
 
     def fill(self, local, buffers, at, jobs):
-        """Puts rows local (unique, past the held prefix) into buffers at at: rows read earlier and still in the page
-        cache are copied now; the rest are queued on jobs and returned."""
+        """Rows read before, still in page cache, are copied now; the rest are queued on jobs."""
+        if local.size == 1:
+            row, position = int(local[0]), int(at[0])
+            seen = (int(self.seen[row >> 3]) >> (row & 7)) & 1
+            if seen and all(_in_core(field.map, local, field.row_bytes)[0] for field in self.fields):
+                for field, buffer in zip(self.fields, buffers):
+                    buffer[position] = field.map[row]
+                return local[:0]
+            for field, buffer in zip(self.fields, buffers):
+                jobs.append((field.fd, field.offset + row * field.row_bytes, memoryview(buffer[position])))
+            return local
         seen = (self.seen[local >> 3] >> (local & 7).astype(np.uint8)) & 1 == 1
         if seen.any():
-            # Through the map an evicted row is a page fault taken with the GIL held; a check walks every page its rows
-            # span, so a spread sample is checked row by row before all rows are.
+            # Map faults hold the GIL: a spread sample is checked row by row before all rows.
             rows = local[seen]
             sample = rows[np.linspace(0, rows.size - 1, min(rows.size, _RESIDENCY_SAMPLE)).astype(np.int64)]
             if not all(_in_core(field.map, sample[i:i + 1], field.row_bytes)[0] for field in self.fields for i in range(sample.size)):
@@ -292,8 +359,7 @@ def _by_shard(shard):
 
 
 class DiskEmbedding(nn.Module):
-    """Stands in for nn.Embedding or nn.QuantizedEmbedding (or a row-sharded one) with rows left on disk; each row goes
-    through the same dequantize, so output matches the module bit for bit."""
+    """Stand-in for nn.Embedding, nn.QuantizedEmbedding or sharded; same dequantize, bit-exact."""
 
     def __init__(self, tables, quantization, dims, normalize_zero):
         super().__init__()
@@ -306,6 +372,10 @@ class DiskEmbedding(nn.Module):
         self.normalize_zero = normalize_zero
 
     def __call__(self, x):
+        fills = getattr(STAGED_FILLS, "fills", None)
+        if fills is not None and (staged := self._staged(x)) is not None:
+            fills.append(staged[1])
+            return staged[0]
         ids = np.asarray(x.astype(mx.int64)).reshape(-1)
         if ids.size and (ids.min() < 0 or ids.max() >= self._offsets[-1]):
             raise IndexError("embedding index is outside the table")
@@ -313,10 +383,59 @@ class DiskEmbedding(nn.Module):
         values = self._lookup(unique)
         if unique.size != ids.size or not np.array_equal(unique, ids):
             values = values[mx.array(inverse.reshape(-1).astype(np.int32))]
+        return self._shaped(values, x)
+
+    def _shaped(self, values, x):
         if self.normalize_zero:
             # The stock sharded embedding scatter-adds rows into zeros, turning -0.0 into +0.0; adding zeros reproduces that bit for bit.
             values = mx.zeros(values.shape, dtype = values.dtype) + values
         return values.reshape(*x.shape, self.dims)
+
+    def _staged(self, x):
+        """(lookup, fill): fill runs first; None when x is too big or a table is resident."""
+        tables, offsets = self._tables, self._offsets
+        fields = tables[0].fields
+        if (x.size > _STAGED_ROWS or any(table.resident for table in tables)
+                or any(f.apart is not None for table in tables for f in table.fields)
+                or any([f.row_bytes for f in table.fields] != [f.row_bytes for f in fields] for table in tables)):
+            return None
+        # A thread's own slots: their last reader is a graph on that thread's stream.
+        slots = _STAGING.__dict__.setdefault("slots", {})
+        key = (id(self), x.size, tuple(field.row_bytes for field in fields))
+        slot = slots.get(key)
+        if slot is not None and slot[3]:
+            return None  # its rows await the fill of a lookup built earlier
+        if slot is None:
+            slot = slots[key] = [[mx.zeros((x.size, field.row_bytes), dtype = mx.uint8) for field in fields], None, None, False]
+        slot[3] = True
+        try:
+            if slot[1] is None:
+                mx.eval(slot[0])
+                slot[1] = [np.asarray(array) for array in slot[0]]
+            if slot[2] is not None:
+                mx.eval(slot[2])  # the graph that read these rows last has run before they change
+            # Dequantizing writes its own buffer; a bare table's lookup would alias the rows the next fill overwrites.
+            rows = slot[0] if self.quantization is not None else [array + 0 for array in slot[0]]
+            slot[2] = values = self._dequantized([field.staged(array) for field, array in zip(fields, rows)])
+            staged_ids = _staged_ids(x)
+        except BaseException:
+            slot[3] = False
+            raise
+
+        def fill():
+            ids = np.asarray(staged_ids)
+            if ids.size and (ids.min() < 0 or ids.max() >= offsets[-1]):
+                raise IndexError("embedding index is outside the table")
+            shard = np.searchsorted(offsets, ids, side = "right") - 1
+            jobs = []
+            for position, (index, row) in enumerate(zip(shard.tolist(), (ids - offsets[shard]).tolist())):
+                for field, view in zip(tables[index].fields, slot[1]):
+                    jobs.append((field.fd, field.offset + row * field.row_bytes, memoryview(view[position])))
+            read_ranges(jobs)
+            slot[3] = False
+
+        fill.abandon = lambda: slot.__setitem__(3, False)
+        return self._shaped(values, x), fill
 
     def _lookup(self, unique):
         tables, offsets = self._tables, self._offsets
@@ -346,6 +465,9 @@ class DiskEmbedding(nn.Module):
         if np.any(positions[1:] < positions[:-1]):
             order = mx.array(np.argsort(positions, kind = "stable").astype(np.int32))
             columns = [column[order] for column in columns]
+        return self._dequantized(columns)
+
+    def _dequantized(self, columns):
         if self.quantization is None:
             return columns[0]
         group_size, bits, mode = self.quantization
@@ -500,9 +622,7 @@ def _replace_module(model, path, replacement):
     setattr(parent, keys[-1], replacement)
 
 
-# Routed experts: the slot cache follows oMLX's MoE expert offload (Apache-2.0, omlx/patches/moe_expert_offload.py) with
-# per-layer slot arrays, decayed-frequency eviction that never evicts the call's own experts, and expert-by-expert runs
-# over capacity.
+# Follows oMLX's MoE expert offload (Apache-2.0); eviction spares the call's own experts.
 
 _PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 # DeepSeek's reference names for them, which DeepSeek V4.1 checkpoints keep.
@@ -519,8 +639,7 @@ _PREFILL_STEP = 2048
 
 
 def _deepseek_v4_step_mask(layer, arguments):
-    """DeepSeek V4 builds one sliding-window mask for the whole call; each step rebuilds it from the block's rotating
-    cache, as chunked prefill does; image-token calls are not causal."""
+    """Mask is rebuilt per step from the rotating cache; image-token calls are not causal."""
     if not arguments.get("causal") or arguments.get("position_offset") is not None:
         return None
     from mlx_vlm.models.base import create_attention_mask
@@ -532,10 +651,72 @@ def _deepseek_v4_step_mask(layer, arguments):
     return lambda h: create_attention_mask(h[:, :, 0, :], local, window_size = window, return_array = True)
 
 
-# Layers with calls wider than a prefill step may run as consecutive steps on their own cache; token axes of
-# token-indexed arguments; either its causal masks or a function (layer, arguments) giving the mask of each step from
-# hidden states (None if not causal); array if a cache asks for arrays.
+class _DeepseekV41Steps:
+    """V4.1 blocks share one cache only the model advances: each step sets its offset and replays the previous block's handoff."""
+
+    @staticmethod
+    def applies(cache):
+        # A batch cache's offset is its rows': runs whole.
+        return type(cache).__name__ == "DeepseekV41Cache"
+
+    def __init__(self, layer, cache):
+        self.cache, self.offset, self.layer = cache, cache.offset, layer.layer_idx
+        self.last = self.layer == cache.n_layers - 1
+        if self.layer == 0:
+            cache.unsloth_wide_steps = {}
+        self.records = cache.unsloth_wide_steps
+
+    def begin(self, start):
+        self.cache.offset = self.offset + start
+        for name, value in self.records.get(start, {}).items():
+            setattr(self.cache, name, value)
+
+    def end(self, start):
+        self.records[start] = {name: getattr(self.cache, name) for name in self.cache.HANDOFF}
+        return self.records[start]
+
+    def finish(self, done):
+        self.cache.offset = self.offset
+        if self.last or not done:
+            self.cache.__dict__.pop("unsloth_wide_steps", None)
+
+    @staticmethod
+    def _layer_lists(cache):
+        return [name for name, value in vars(cache).items() if isinstance(value, list) and len(value) == cache.n_layers]
+
+    @staticmethod
+    def _snapshot(cache, offset, lists):
+        snapshot = copy.copy(cache)
+        snapshot.__dict__.pop("unsloth_wide_steps", None)
+        snapshot.__dict__.update(lists, offset = offset)
+        if cache.engram is not None:  # the model hashes a whole call's tokens before its blocks run
+            snapshot.engram = cache.engram[:, :offset]
+        return snapshot
+
+    def capture(self, rows, copy_cache, captured):
+        # Copies: later steps write the cache's buffers in place. The last block files the chunked-prefill snapshot.
+        held = self.records.setdefault("captured", {})
+        held[self.layer] = {name: None if (value := getattr(self.cache, name)[self.layer]) is None else mx.contiguous(value)
+                            for name in self._layer_lists(self.cache)}
+        mx.eval(list(held[self.layer].values()))
+        if self.last:
+            lists = {name: [held[layer][name] for layer in range(self.cache.n_layers)] for name in held[self.layer]}
+            captured[id(self.cache)] = copy_cache(self._snapshot(self.cache, self.offset + rows, lists))
+
+    @classmethod
+    def capture_whole(cls, layer, cache, rows):
+        if not cls.applies(cache) or layer.layer_idx != cache.n_layers - 1:
+            return None
+        return cls._snapshot(cache, cache.offset + rows, {name: list(getattr(cache, name)) for name in cls._layer_lists(cache)})
+
+
+# Wider-than-prefill calls step on its cache. Entries: token axes; masks (causal, 'array' for array
+# caches, or a (layer, arguments) function, None if not causal); optional stepping class.
 _WIDE_LAYERS = {
+    "mlx_vlm.models.deepseek_v41.language.DeepseekV41Block": (
+        {"h": 1, "pre_mix": 1, "image_mask": 1}, (None,), _DeepseekV41Steps),
+    "mlx_vlm.models.glm5_next.language.DecoderLayer": ({"x": 1, "prev_topk_indices": 1}, (None,)),
+    "mlx_vlm.models.minimax_m3_vl.language.MiniMaxDecoderLayer": ({"x": 1, "position_ids": -1}, ("causal",)),
     "mlx_vlm.models.qwen4_exp.language.Qwen4ExpDecoderLayer": (
         {"hidden_states": 1, "input_ids": 1, "position_ids": -1}, (None, "causal")),
     "mlx_vlm.models.deepseek_v4.language.DeepseekV4Block": ({"h": 1, "input_ids": 1}, _deepseek_v4_step_mask),
@@ -579,6 +760,8 @@ def _table_reader():
 
 
 _SCORE_DECAY, _SCORE_DECAY_EVERY = 0.7, 4
+# DeepSeek V4.1's decode reuses an expert over a longer span than the stock rule keeps: half-life of 16 calls.
+_SCORE_DECAYS = {"DeepseekV41SwitchGLU": (0.5 ** (1 / 16), 1)}
 # Pending outputs a slot table keeps before evaluating them (decode has evaluated them by then).
 _PENDING_READERS, _PENDING_BYTES = 8, 32 << 20
 
@@ -589,8 +772,7 @@ def _picks_rhs(rows, routes, experts):
 
 
 class _FullTableKernels:
-    """Mixed into a slot table's QuantizedSwitchLinear: MLX picks a sorted call's kernel by table size, so a call the
-    full table would run per-route runs unsorted, computing each route alone."""
+    """Sorted-call kernels depend on table size, so per-route full-table calls run unsorted."""
 
     def __call__(self, x, indices, sorted_indices = False):
         if sorted_indices and not _picks_rhs(x.shape[-2], indices.size, self.full_experts):
@@ -604,12 +786,15 @@ class _FullTableKernels:
 _SLOT_CLASSES = {}
 
 
-def _slot_projection(projection, arrays, full_experts):
-    base = type(projection)
+def slot_class(base):
     if base not in _SLOT_CLASSES:
         _SLOT_CLASSES[base] = type(f"Slot{base.__name__}", (_FullTableKernels, base), {})
+    return _SLOT_CLASSES[base]
+
+
+def _slot_projection(projection, arrays, full_experts):
     slot = copy.copy(projection)
-    slot.__class__ = _SLOT_CLASSES[base]
+    slot.__class__ = slot_class(type(projection))
     for name, array in arrays.items():
         slot[name] = array
     slot.full_experts = full_experts
@@ -617,9 +802,9 @@ def _slot_projection(projection, arrays, full_experts):
 
 
 class _ExpertSlots:
-    """One layer's experts in capacity slots; a miss evicts the lowest decayed routing count (+1 per route, x0.7 every 4 calls) among experts the call does not use."""
+    """Experts in capacity slots; misses evict lowest decayed route count not used by the call."""
 
-    def __init__(self, fields, experts, capacity):
+    def __init__(self, fields, experts, capacity, decay = (_SCORE_DECAY, _SCORE_DECAY_EVERY)):
         self.fields = fields  # [(projection, name, _Field)]
         self.capacity = capacity
         self.arrays = {
@@ -639,13 +824,14 @@ class _ExpertSlots:
         self.score = np.zeros(experts, dtype = np.float32)
         self.expert_bytes = sum(field.row_bytes for _, _, field in fields)
         self.calls = self.hits = self.misses = 0
+        self.decay = decay
 
     def ensure(self, routes, experts):
         """Make ``experts`` (unique, at most ``capacity``) resident; ``routes`` are the call's routes."""
         np.add.at(self.score, routes, 1.0)
         self.calls += 1
-        if self.calls % _SCORE_DECAY_EVERY == 0:
-            self.score *= _SCORE_DECAY
+        if self.calls % self.decay[1] == 0:
+            self.score *= self.decay[0]
         missing = experts[self.slot_of[experts] < 0]
         self.hits += experts.size - missing.size
         if not missing.size:
@@ -716,9 +902,8 @@ class _GLUPart:
 
 
 class OffloadSwitchGLU(nn.Module):
-    """Stands in for a SwitchGLU of quantized experts kept in the checkpoint: a call reads routed experts into slots and
-    runs a copy of the original module on them; over capacity it runs expert by expert, reading each expert once per
-    position where stock runs decode block positions one at a time."""
+    """Stand-in for a SwitchGLU of quantized checkpoint experts: reads routed experts into slots and
+    runs a copy of the original module; over capacity, expert by expert, once per position."""
 
     def __init__(self, glu, slots, experts):
         super().__init__()
@@ -741,13 +926,12 @@ class OffloadSwitchGLU(nn.Module):
 
     def _routes(self, indices):
         object.__setattr__(self, "_spare", None)
+        read_staged()
         routes = np.asarray(indices).reshape(-1).astype(np.int64)
         return routes, np.unique(routes)
 
     def _table(self, spare = None):
-        """The stock module on spare or a new table of all the layer's experts, plus the function filling it (resident
-        experts copied from slots, others read in runs); None when a field is cast at load, since its bytes on disk
-        are then not the table's."""
+        """Stock module with resident-expert fill; None if cast at load (disk bytes differ)."""
         slots = self._slots
         if any(field.cast is not None for _, _, field in slots.fields):
             return None
@@ -874,8 +1058,7 @@ class OffloadSwitchGLU(nn.Module):
         return up, gate, activated, glu.down_proj.gather(activated, slots, sort)
 
     def _by_expert(self, row_of_route, routes, run):
-        """Runs run(experts, rows) over every route expert by expert in slot-sized chunks, each evaluated before the
-        next is read; outputs come back as [routes, dims] in route order."""
+        """Slot-size chunks, each evaluated before next; outputs [routes, dims] in route order."""
         slots = self._slots
         resident = slots.slot_of[routes] >= 0
         # Resident experts first, so a chunk's misses evict only experts already used.
@@ -894,9 +1077,8 @@ class OffloadSwitchGLU(nn.Module):
         return tuple(mx.concatenate(column)[inverse] for column in zip(*outputs))
 
     def _gather_run(self, rows, compute, sort, weights = None):
-        """Chunks as stock gathers, one route per row; sort keeps a chunk on gather_qmm_rhs by sorting and padding it to
-        the slot table's minimum for that kernel; with weights ([..., top_k]) sources are routes and compute gets
-        them too."""
+        """One route per row, as stock; sort keeps each on gather_qmm_rhs, sorted and padded to the
+        slot table's minimum; with weights ([..., top_k]), sources and compute get routes."""
         slots = self._slots
         floor = max(16, 4 * slots.capacity)
 
@@ -924,9 +1106,8 @@ class OffloadSwitchGLU(nn.Module):
         return run
 
     def _block_run(self, glu, rows, dtype):
-        """Chunks as mlx-vlm decode blocks of the chunk's tokens; those kernels give a route the same result whatever
-        the block's other positions and routes are, so each token's routes form a position, padded by repeating one,
-        at least two positions per block."""
+        """Chunks run as mlx-vlm decode blocks: each token's routes form a position, padded by
+        repeating one to at least two per block, since a route's result ignores other positions."""
         slots = self._slots
         from mlx_vlm.models.linear import DECODE_BLOCK_SIZE
 
@@ -1000,6 +1181,12 @@ class OffloadSwitchGLU(nn.Module):
         object.__setattr__(self, "_parts", ((x, indices), up, gate, activated, down))
         return up
 
+    def projections(self):
+        """The slot table's expert projections, then any full or read-ahead table's: calls run on them, outside the module tree."""
+        full, ahead = self._full, self._ahead   # each read once: another thread may consume them
+        tables = (self._glu, full, ahead and ahead[1])
+        return [getattr(glu, name) for glu in tables if glu is not None for name in _PROJECTIONS]
+
     def offload_bytes(self):
         """``(on disk, resident)`` bytes of the experts this stands in for."""
         slots = self._slots
@@ -1031,9 +1218,8 @@ def _is_cache_mask(mask, built):
 
 
 class _WideLayer:
-    """Mixed into a _WIDE_LAYERS decoder layer of a stack with offloaded experts: a call wider than _PREFILL_STEP runs
-    as consecutive steps on the layer's cache, with all its experts read once per call (next layer read ahead) and
-    decode slots left alone."""
+    """Mixed into a _WIDE_LAYERS layer of an offloaded stack: a call wider than _PREFILL_STEP runs
+    as steps on its cache, reading all experts once per call; decode slots left alone."""
 
     def __call__(self, *args, **kwargs):
         axes = self._wide_axes
@@ -1053,13 +1239,14 @@ class _WideLayer:
             built = _cache_mask(cache, hidden.shape[1]) if hasattr(cache, "make_mask") else mask
             step_mask = None
             causal = (mask is None or isinstance(mask, str)) and mask in masks and not isinstance(built, mx.array) and mask == built
-        if cache is None or not causal:
+        if cache is None or not causal or self._wide_steps is not None and not self._wide_steps.applies(cache):
             return self._whole(hidden, args, kwargs)
         switch = self._offload_switch
         table = switch is not None and switch._wide(read_next = True)
         given = {name: bound.arguments.get(name) for name in axes}
         capture = getattr(_prefill_capture, "request", None)
-        outputs = []
+        shared = self._wide_steps(self, cache) if self._wide_steps is not None else None
+        outputs, done = [], False
         try:
             for start in range(0, hidden.shape[1], _PREFILL_STEP):
                 for name, axis in axes.items():
@@ -1067,14 +1254,24 @@ class _WideLayer:
                         bound.arguments[name] = _token_slice(given[name], axis, start, start + _PREFILL_STEP)
                 if step_mask is not None:
                     bound.arguments["mask"] = step_mask(bound.arguments[first])
+                if shared is not None:
+                    shared.begin(start)
                 output = super().__call__(*bound.args[1:], **bound.kwargs)
-                mx.eval(output, cache.state)
+                mx.eval(output, cache.state, shared.end(start) if shared is not None else ())
                 outputs.append(output)
                 if capture is not None and min(start + _PREFILL_STEP, hidden.shape[1]) == capture[0]:
-                    capture[2][id(cache)] = capture[1](cache)
+                    if shared is not None:
+                        shared.capture(capture[0], capture[1], capture[2])
+                    else:
+                        capture[2][id(cache)] = capture[1](cache)
+            done = True
         finally:
+            if shared is not None:
+                shared.finish(done)
             if table:
                 switch._narrow()
+        if isinstance(outputs[0], tuple):
+            return tuple(None if parts[0] is None else mx.concatenate(parts, axis = axes[first]) for parts in zip(*outputs))
         return mx.concatenate(outputs, axis = axes[first])
 
     def _whole(self, hidden, args, kwargs):
@@ -1084,7 +1281,10 @@ class _WideLayer:
             cache = self._wide_signature.bind(self, *args, **kwargs).arguments.get("cache")
             if cache is not None:
                 mx.eval(output, cache.state)
-                capture[2][id(cache)] = capture[1](cache)
+                if self._wide_steps is None:
+                    capture[2][id(cache)] = capture[1](cache)
+                elif (snapshot := self._wide_steps.capture_whole(self, cache, hidden.shape[1])) is not None:
+                    capture[2][id(cache)] = capture[1](snapshot)
         return output
 
 
@@ -1093,8 +1293,7 @@ _prefill_capture = threading.local()
 
 
 def wide_prefill_step(model):
-    """The step every wide single-row prefill call of model runs in, as a prefill chunked at it; None when a layer may
-    run a call whole (unregistered layer, DeepSeek V4 image rows)."""
+    """Step for wide single-row prefill; None for unregistered layer or DeepSeek V4 image rows."""
     modules = dict(model.named_modules())
     switches = [module for module in modules.values() if isinstance(module, OffloadSwitchGLU)]
     wide = {path for path, layer in modules.items() if isinstance(layer, _WideLayer)}
@@ -1133,6 +1332,7 @@ def _widen_layers(model, switches):
         if base not in _WIDE_CLASSES:
             _WIDE_CLASSES[base] = type(base.__name__, (_WideLayer, base), {
                 "_wide_axes": spec[0], "_wide_masks": staticmethod(spec[1]) if callable(spec[1]) else spec[1], "_wide_signature": inspect.signature(base.__call__),
+                "_wide_steps": spec[2] if len(spec) > 2 else None,
             })
         layer.__class__ = _WIDE_CLASSES[base]
         object.__setattr__(layer, "_offload_switch", held[0] if held else None)
@@ -1176,8 +1376,7 @@ def _top_k(model, path):
 
 
 def _expert_tensors(store, path, projection, name, expected):
-    """(names, None) of a stacked expert parameter's per-expert tensors when stored apart (mlx-vlm stacks them at load,
-    as for GLM-5); (None, reason) on mismatch; None if absent."""
+    """(names, None) of apart-stored experts; (None, reason) on mismatch; None if absent."""
     if not path.endswith(".switch_mlp"):
         return None
     base = path[:-len("switch_mlp")] + "experts."
@@ -1257,9 +1456,7 @@ def offloadable(model, model_dir, *, cast_dtype = None):
 
 
 def offload_experts(model, model_dir, fraction, *, cast_dtype = None):
-    """Replace every SwitchGLU of quantized experts in model with an OffloadSwitchGLU reading model_dir's shards into
-    slots for 1-fraction of each layer's experts (at least max(8, top_k)); run before any evaluation; cast_dtype as
-    offload_ple; returns {layers, on_disk_bytes, resident_bytes, skipped}."""
+    """Offloads quantized SwitchGLU; run before any evaluation; slots at least max(8, top_k)."""
     cast_for = _cast_rule(model, cast_dtype)
     store = CheckpointTensors(model_dir)
     report = {"layers": 0, "on_disk_bytes": 0, "resident_bytes": 0, "skipped": []}
@@ -1274,7 +1471,7 @@ def offload_experts(model, model_dir, fraction, *, cast_dtype = None):
         if capacity >= experts:
             report["skipped"].append((path, f"{experts} experts fit in {capacity} slots"))
             continue
-        slots = _ExpertSlots(fields, experts, capacity)
+        slots = _ExpertSlots(fields, experts, capacity, _SCORE_DECAYS.get(type(glu).__name__, (_SCORE_DECAY, _SCORE_DECAY_EVERY)))
         stock = copy.copy(glu)
         for projection in _PROJECTIONS:
             arrays = {name: slots.arrays[p, name] for p, name, _ in fields if p == projection}
@@ -1405,17 +1602,20 @@ def _expert_overhead(inventory):
 def offload_footprint(inventory, ple, experts):
     """Memory the offloadable PLE tables and experts hold with ple / experts offloaded (None for off), working memory included; other weights are unchanged."""
     ple_bytes = inventory["ple_bytes"] if inventory["ple"] is None else 0
-    held = ple_bytes * (1 - (ple or 0)) + (_PLE_OVERHEAD if ple and ple_bytes else 0)
+    held = ple_bytes * (1 - (ple or 0))
+    working = _PLE_OVERHEAD if ple and ple_bytes else 0
     if experts and inventory["expert_bytes"]:
         kept = max(inventory["expert_floor_bytes"], inventory["expert_bytes"] * (1 - experts))
-        return held + kept + _expert_overhead(inventory)
-    return held + inventory["expert_bytes"]
+        working += _expert_overhead(inventory)
+        if ple and ple_bytes:
+            working -= _CACHE_CAP
+        return held + kept + working
+    return held + inventory["expert_bytes"] + working
 
 
 def context_bytes(model_dir, tokens, prefill_step = PREFILL_STEPS[0], dtype_bytes = 2):
-    """Bytes for tokens of context, from the config: attention KV cache doubled (with its growing transients), a prefill
-    step's logits and a reserve; fitted above Qwen3.8-Flash-Next's measured peaks (13.7 GiB over the weights at 262K
-    tokens)."""
+    """Context bytes from config: attention KV cache doubled (with transients), prefill logits, a
+    reserve; fitted above Qwen3.8-Flash-Next's peaks (13.7 GiB over weights at 262K tokens)."""
     config = _text_config(model_dir)
     layers = config.get("num_hidden_layers", 0)
     types = config.get("layer_types")
@@ -1447,6 +1647,26 @@ def _largest_context(cost, limit, low, high):
     return low + lo * OFFLOAD_CONTEXT_STEP
 
 
+def _offload_room(budget, resident):
+    return min(budget - SAFETY_MARGIN[0], budget / (1 + SAFETY_MARGIN[1])) - resident
+
+
+def prefill_step_limit(*, budget, resident, inventory, context_cost, context, ple, experts):
+    """Largest fitting prefill width at fixed residency; widths beyond the context cannot add prompt rows."""
+    weights = resident + offload_footprint(inventory, ple, experts)
+    room = _offload_room(budget, weights)
+    if context_cost(context, 0) > room:
+        return None
+    low, high = 0, max(context, PREFILL_STEPS[-1])
+    while low < high:
+        middle = (low + high + 1) // 2
+        if context_cost(context, middle) <= room:
+            low = middle
+        else:
+            high = middle - 1
+    return low
+
+
 def plan_offload(
     *,
     budget,
@@ -1467,7 +1687,7 @@ def plan_offload(
     ple_bytes = inventory["ple_bytes"] if inventory["ple"] is None else 0
     expert_bytes, floor = inventory["expert_bytes"], inventory["expert_floor_bytes"]
     per_layer = inventory["experts_per_layer"]
-    room = min(budget - SAFETY_MARGIN[0], budget / (1 + SAFETY_MARGIN[1])) - resident
+    room = _offload_room(budget, resident)
     nothing = {"ple": None, "experts": None, "context": None, "prefill_step": None}
 
     def footprint(ple, experts):
@@ -1484,7 +1704,7 @@ def plan_offload(
         if not expert_auto:
             return None
         ple = ple_choices[-1]
-        keep = weights_room - footprint(ple, None) + expert_bytes - _expert_overhead(inventory)
+        keep = weights_room - footprint(ple, 1.0) + floor
         kept = min(per_layer, int(keep * per_layer // expert_bytes)) if keep > 0 else 0
         if kept * expert_bytes // per_layer < floor:
             return None
